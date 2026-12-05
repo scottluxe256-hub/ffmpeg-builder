@@ -1,0 +1,267 @@
+name: Build FFmpeg Static & Bundle 7 AI Models
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build-and-bundle:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Install Build & Python Dependencies (APT)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential autoconf automake libtool pkg-config \
+            nasm yasm cmake git curl ninja-build python3 python3-venv python3-pip zstd
+
+      - name: Setup Environment Variables
+        run: |
+          INSTALL_DIR="$GITHUB_WORKSPACE/build_assets"
+          SRC_DIR="$GITHUB_WORKSPACE/build_sources"
+          BUNDLE_DIR="$GITHUB_WORKSPACE/upscaler_bundle"
+          AI_VENV="$BUNDLE_DIR/ai_venv"
+
+          mkdir -p "$SRC_DIR" "$INSTALL_DIR/lib/pkgconfig" "$INSTALL_DIR/lib64/pkgconfig" "$INSTALL_DIR/include"
+          mkdir -p "$BUNDLE_DIR/bin" "$BUNDLE_DIR/models"
+
+          echo "INSTALL_DIR=$INSTALL_DIR" >> $GITHUB_ENV
+          echo "PREFIX=$INSTALL_DIR" >> $GITHUB_ENV
+          echo "SRC=$SRC_DIR" >> $GITHUB_ENV
+          echo "BUNDLE_DIR=$BUNDLE_DIR" >> $GITHUB_ENV
+          echo "AI_VENV=$AI_VENV" >> $GITHUB_ENV
+          echo "PKG_CONFIG_PATH=$INSTALL_DIR/lib/pkgconfig:$INSTALL_DIR/lib64/pkgconfig:$INSTALL_DIR/share/pkgconfig" >> $GITHUB_ENV
+          echo "CFLAGS=-O3 -fPIC" >> $GITHUB_ENV
+          echo "CXXFLAGS=-O3 -fPIC" >> $GITHUB_ENV
+          echo "LDFLAGS=-L$INSTALL_DIR/lib -L$INSTALL_DIR/lib64" >> $GITHUB_ENV
+
+      # --- 1. BUILD EXTERNAL LIBRARIES (CORE + x264 + x265 + FDK-AAC) ---
+
+      - name: "1. Build zlib (Core & PNG Lossless)"
+        run: |
+          set -euxo pipefail
+          git clone --depth 1 https://github.com/madler/zlib.git "$SRC/zlib"
+          cd "$SRC/zlib"
+          ./configure --prefix="$PREFIX" --static
+          make -j$(nproc) && make install
+
+      - name: "2. Build x264"
+        run: |
+          set -euxo pipefail
+          git clone --depth 1 https://code.videolan.org/videolan/x264.git "$SRC/x264"
+          cd "$SRC/x264"
+          ./configure --prefix="$PREFIX" --enable-static --enable-pic --disable-cli
+          make -j$(nproc) && make install
+
+      - name: "3. Build x265 (Official v4.3 - Assembly ON)"
+        run: |
+          set -euxo pipefail
+          curl -sSL "https://github.com/Multicorewareinc/x265/releases/download/4.3/x265_4.3.tar.gz" -o x265_4.3.tar.gz
+          mkdir -p "$SRC/x265"
+          tar -xzf x265_4.3.tar.gz -C "$SRC/x265" --strip-components=1
+
+          sed -i '/CMP0025/d' "$SRC/x265/source/CMakeLists.txt"
+          sed -i '/CMP0054/d' "$SRC/x265/source/CMakeLists.txt"
+
+          cmake -G "Ninja" -S "$SRC/x265/source" -B "$SRC/x265/build" \
+            -DCMAKE_INSTALL_PREFIX="$PREFIX" \
+            -DCMAKE_INSTALL_LIBDIR=lib \
+            -DENABLE_SHARED=OFF \
+            -DENABLE_CLI=OFF \
+            -DEXPORT_C_API=ON \
+            -DENABLE_ASSEMBLY=ON \
+            -DCMAKE_POLICY_VERSION_MINIMUM=3.5
+          ninja -C "$SRC/x265/build" install
+          printf "prefix=%s\nexec_prefix=\${prefix}\nlibdir=\${prefix}/lib\nincludedir=\${prefix}/include\n\nName: x265\nDescription: H.265/HEVC video encoder\nVersion: 4.3\nLibs: -L\${libdir} -lx265 -lstdc++ -lm -lrt -ldl\nCflags: -I\${includedir}\n" "$PREFIX" > "$PREFIX/lib/pkgconfig/x265.pc"
+
+      - name: "4. Build fdk-aac"
+        run: |
+          set -euxo pipefail
+          git clone --depth 1 https://github.com/mstorsjo/fdk-aac.git "$SRC/fdk-aac"
+          cd "$SRC/fdk-aac" && ./autogen.sh
+          ./configure --prefix="$PREFIX" --enable-static --disable-shared --with-pic
+          make -j$(nproc) && make install
+
+      # --- 2. BUILD FFMPEG STATIC (LATEST STABLE RELEASE) ---
+
+      - name: "5. Build FFmpeg Latest Stable Ubuntu x86_64"
+        run: |
+          set -euxo pipefail
+          LATEST_TAG=$(git ls-remote --tags --refs https://github.com/FFmpeg/FFmpeg.git 'refs/tags/n*' \
+            | awk -F'/' '{print $3}' \
+            | grep -E '^n[0-9]+\.[0-9]+(\.[0-9]+)?$' \
+            | sort -V \
+            | tail -n 1)
+
+          echo "Mengambil rilis FFmpeg stable terbaru: $LATEST_TAG"
+
+          mkdir ffmpeg_source && cd ffmpeg_source
+          git init -q
+          git remote add origin https://github.com/FFmpeg/FFmpeg.git
+          git fetch --depth 1 origin tag "$LATEST_TAG"
+          git checkout -q FETCH_HEAD
+
+          export PKG_CONFIG_PATH="$INSTALL_DIR/lib/pkgconfig:$INSTALL_DIR/lib64/pkgconfig:$INSTALL_DIR/share/pkgconfig:${PKG_CONFIG_PATH:-}"
+
+          ./configure \
+            --prefix="$INSTALL_DIR" \
+            --pkg-config=pkg-config --pkg-config-flags="--static" \
+            --extra-cflags="-I$INSTALL_DIR/include -O3 -fPIC" \
+            --extra-cxxflags="-I$INSTALL_DIR/include -O3 -fPIC" \
+            --extra-ldflags="-L$INSTALL_DIR/lib -L$INSTALL_DIR/lib64" \
+            --extra-libs="-lstdc++ -lm -lz -lpthread -ldl -lrt" \
+            --enable-static --disable-shared \
+            --enable-gpl --enable-nonfree \
+            --enable-asm \
+            --enable-libx264 --enable-libx265 --enable-libfdk-aac \
+          || { echo "----- ffbuild/config.log (300 baris terakhir) -----"; [ -f ffbuild/config.log ] && tail -n 300 ffbuild/config.log || true; exit 1; }
+
+          make -j$(nproc)
+          strip ffmpeg ffprobe
+
+          cp ffmpeg ffprobe "$BUNDLE_DIR/bin/"
+          cd "$GITHUB_WORKSPACE"
+          rm -rf "$SRC" ffmpeg_source
+
+      # --- 3. SETUP AI ENGINE & DOWNLOAD 7 MODEL AI SEKALIGUS ---
+
+      - name: "6. Setup AI Engine (PyTorch CPU + Spandrel)"
+        run: |
+          set -euxo pipefail
+          python3 -m venv "$AI_VENV"
+          "$AI_VENV/bin/pip" install --upgrade pip
+          "$AI_VENV/bin/pip" install --no-cache-dir torch torchvision --index-url https://download.pytorch.org/whl/cpu
+          "$AI_VENV/bin/pip" install --no-cache-dir spandrel opencv-python-headless numpy pillow requests
+
+      - name: "7. Download 7 Model AI ke Bundle"
+        run: |
+          set -euxo pipefail
+          cd "$BUNDLE_DIR/models"
+
+          echo "1/7 [HD] Download realesr-general-x4v3..."
+          curl -fSL "https://github.com/xinntao/Real-ESRGAN/releases/download/v0.2.5.0/realesr-general-x4v3.pth" -o hd_realesr_general_x4v3.pth
+
+          echo "2/7 [HD+] Download 4x-UltraSharp..."
+          curl -fSL "https://huggingface.co/Kim2091/UltraSharp/resolve/main/4x-UltraSharp.pth" -o hdplus_4x_UltraSharp.pth
+
+          echo "3/7 [POTRET] Download CodeFormer + Face Detector..."
+          curl -fSL "https://github.com/sczhou/CodeFormer/releases/download/v0.1.0/codeformer.pth" -o potret_codeformer.pth
+          curl -fSL "https://github.com/xinntao/facexlib/releases/download/v0.1.0/detection_Resnet50_Final.pth" -o potret_face_detector.pth
+
+          echo "4/7 [UHD AI] Download RealESRGAN_x4plus..."
+          curl -fSL "https://github.com/xinntao/Real-ESRGAN/releases/download/v0.1.0/RealESRGAN_x4plus.pth" -o uhd_RealESRGAN_x4plus.pth
+
+          echo "5/7 [ANIME] Download RealESRGAN_x4plus_anime_6B..."
+          curl -fSL "https://github.com/xinntao/Real-ESRGAN/releases/download/v0.2.2.4/RealESRGAN_x4plus_anime_6B.pth" -o anime_RealESRGAN_x4plus_anime_6B.pth
+
+          echo "6/7 [BLUR] Download 4x-ClearRealityV1..."
+          curl -fSL "https://huggingface.co/Kim2091/ClearRealityV1/resolve/main/4x-ClearRealityV1.pth" -o blur_4x_ClearRealityV1.pth
+
+          echo "7/7 [TEKS] Download 4x-AnimeSharp (High-Contrast Edge/Text)..."
+          curl -fSL "https://huggingface.co/Kim2091/AnimeSharp/resolve/main/4x-AnimeSharp.pth" -o teks_4x_AnimeSharp.pth
+
+          ls -lh "$BUNDLE_DIR/models"
+
+      # --- 4. TEST FFMPEG + VERIFIKASI KE-7 MODEL AI ---
+
+      - name: "8. Test FFmpeg & Verifikasi Semua 7 Model AI"
+        run: |
+          set -euxo pipefail
+          FFMPEG_BIN="$BUNDLE_DIR/bin/ffmpeg"
+          FFPROBE_BIN="$BUNDLE_DIR/bin/ffprobe"
+
+          echo "=== [TEST 1] CEK VERSI & BUILD FFMPEG ==="
+          "$FFMPEG_BIN" -version
+
+          echo "=== [TEST 2] TEST ENCODE H.264 + FDK-AAC & H.265 ==="
+          "$FFMPEG_BIN" -v error -f lavfi -i testsrc=duration=1:size=1280x720:rate=30 \
+                        -f lavfi -i sine=frequency=1000:duration=1 \
+                        -c:v libx264 -preset fast -pix_fmt yuv420p -c:a libfdk_aac test_x264.mp4
+
+          "$FFMPEG_BIN" -v error -f lavfi -i testsrc=duration=1:size=1280x720:rate=30 \
+                        -c:v libx265 -crf 24 -pix_fmt yuv420p test_x265.mp4
+
+          echo "=== [TEST 3] VERIFIKASI 7 MODEL AI & TEST RENDER 5K PNG ==="
+          "$FFMPEG_BIN" -v error -f lavfi -i testsrc=duration=0.1:size=640x360:rate=10 \
+                        -frames:v 1 -c:v png -pix_fmt rgb24 test_input.png
+
+          cat << 'EOF' > verify_7_models.py
+          import os
+          import sys
+          import subprocess
+          import cv2
+          import numpy as np
+          import torch
+          from spandrel import ModelLoader, ImageModelDescriptor
+
+          models_dir, input_path, output_path, ffmpeg_bin = sys.argv[1:5]
+          loader = ModelLoader(device=torch.device("cpu"))
+
+          model_files = [
+              "hd_realesr_general_x4v3.pth",
+              "hdplus_4x_UltraSharp.pth",
+              "potret_codeformer.pth",
+              "uhd_RealESRGAN_x4plus.pth",
+              "anime_RealESRGAN_x4plus_anime_6B.pth",
+              "blur_4x_ClearRealityV1.pth",
+              "teks_4x_AnimeSharp.pth",
+          ]
+
+          loaded_models = {}
+          for fname in model_files:
+              path = os.path.join(models_dir, fname)
+              m = loader.load_from_file(path)
+              assert isinstance(m, ImageModelDescriptor), f"Gagal memuat {fname}"
+              m.eval()
+              loaded_models[fname] = m
+              print(f"[OK] {fname} -> Arsitektur: {type(m.model).__name__} ({m.scale}x)")
+
+          # Tes inference + pipe ke FFmpeg 5120x2880 PNG lossless
+          bgr = cv2.imread(input_path, cv2.IMREAD_COLOR)
+          rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB).astype(np.float32) / 255.0
+          tensor = torch.from_numpy(rgb).permute(2, 0, 1).unsqueeze(0)
+
+          with torch.no_grad():
+              out_tensor = loaded_models["hd_realesr_general_x4v3.pth"](tensor)
+
+          out_rgb = out_tensor.squeeze(0).permute(1, 2, 0).clamp(0, 1).cpu().numpy()
+          h_out, w_out = out_rgb.shape[:2]
+          final_uint8 = (out_rgb * 255.0).round().astype(np.uint8)
+
+          cmd = [
+              ffmpeg_bin, "-y", "-v", "error",
+              "-f", "rawvideo", "-pix_fmt", "rgb24",
+              "-s", f"{w_out}x{h_out}", "-r", "1", "-i", "pipe:0",
+              "-vf", "scale=5120:2880:flags=lanczos,cas=0.2",
+              "-frames:v", "1", "-c:v", "png", "-pix_fmt", "rgb24",
+              output_path
+          ]
+          proc = subprocess.Popen(cmd, stdin=subprocess.PIPE)
+          proc.communicate(input=final_uint8.tobytes())
+          assert proc.returncode == 0, "Pipe ke FFmpeg gagal!"
+          print("=== SEMUA 7 MODEL AI & FFMPEG 5K PNG SUKSES 100%! ===")
+          EOF
+
+          "$AI_VENV/bin/python" verify_7_models.py "$BUNDLE_DIR/models" test_input.png test_output_5k.png "$FFMPEG_BIN"
+
+          "$FFPROBE_BIN" -v error -select_streams v:0 \
+            -show_entries stream=codec_name,width,height,pix_fmt \
+            -of default=noprint_wrappers=1 test_output_5k.png
+
+      - name: "9. Bungkus FFmpeg + 7 Model AI Jadi Satu Paket"
+        run: |
+          set -euxo pipefail
+          tar --zstd -cf ffmpeg-ai-7models-bundle.tar.zst -C "$GITHUB_WORKSPACE" upscaler_bundle
+          ls -lh ffmpeg-ai-7models-bundle.tar.zst
+
+      - name: Upload Paket FFmpeg + 7 Model AI
+        uses: actions/upload-artifact@v4
+        with:
+          name: ffmpeg-ai-7models-bundle
+          path: |
+            ffmpeg-ai-7models-bundle.tar.zst
+            test_output_5k.png
+          compression-level: 0
