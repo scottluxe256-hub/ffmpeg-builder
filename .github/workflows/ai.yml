@@ -128,13 +128,13 @@ jobs:
 
       # --- 3. SETUP AI ENGINE & DOWNLOAD 7 MODEL AI SEKALIGUS ---
 
-      - name: "6. Setup AI Engine (PyTorch CPU + Spandrel)"
+      - name: "6. Setup AI Engine (PyTorch CPU + Spandrel + Extra Arches)"
         run: |
           set -euxo pipefail
           python3 -m venv "$AI_VENV"
           "$AI_VENV/bin/pip" install --upgrade pip
           "$AI_VENV/bin/pip" install --no-cache-dir torch torchvision --index-url https://download.pytorch.org/whl/cpu
-          "$AI_VENV/bin/pip" install --no-cache-dir spandrel opencv-python-headless numpy pillow requests
+          "$AI_VENV/bin/pip" install --no-cache-dir spandrel spandrel-extra-arches opencv-python-headless numpy pillow requests
 
       - name: "7. Download 7 Model AI ke Bundle"
         run: |
@@ -147,9 +147,8 @@ jobs:
           echo "2/7 [HD+] Download 4x-UltraSharp..."
           curl -fSL "https://huggingface.co/Kim2091/UltraSharp/resolve/main/4x-UltraSharp.pth" -o hdplus_4x_UltraSharp.pth
 
-          echo "3/7 [POTRET] Download CodeFormer + Face Detector..."
+          echo "3/7 [POTRET] Download CodeFormer..."
           curl -fSL "https://github.com/sczhou/CodeFormer/releases/download/v0.1.0/codeformer.pth" -o potret_codeformer.pth
-          curl -fSL "https://github.com/xinntao/facexlib/releases/download/v0.1.0/detection_Resnet50_Final.pth" -o potret_face_detector.pth
 
           echo "4/7 [UHD AI] Download RealESRGAN_x4plus..."
           curl -fSL "https://github.com/xinntao/Real-ESRGAN/releases/download/v0.1.0/RealESRGAN_x4plus.pth" -o uhd_RealESRGAN_x4plus.pth
@@ -195,7 +194,10 @@ jobs:
           import cv2
           import numpy as np
           import torch
-          from spandrel import ModelLoader, ImageModelDescriptor
+          import spandrel_extra_arches
+          from spandrel import MAIN_REGISTRY, ModelLoader, ImageModelDescriptor
+
+          MAIN_REGISTRY.add(*spandrel_extra_arches.EXTRA_REGISTRY)
 
           models_dir, input_path, output_path, ffmpeg_bin = sys.argv[1:5]
           loader = ModelLoader(device=torch.device("cpu"))
