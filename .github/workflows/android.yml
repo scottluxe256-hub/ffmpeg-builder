@@ -3,6 +3,10 @@ name: Build FFmpeg Static Android ARM64
 on:
   workflow_dispatch:
 
+env:
+  # Naikkan nilai ini kalau suatu saat mengubah versi/flag library agar cache build_assets diperbarui
+  LIBS_CACHE_KEY: libs-arm64-stable-2026-12
+
 jobs:
   build-android-static:
     runs-on: ubuntu-latest
@@ -16,12 +20,21 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y build-essential autoconf automake libtool pkg-config \
-            git yasm nasm texinfo cmake ninja-build wget unzip python3 binutils p7zip-full
+            git yasm nasm texinfo cmake ninja-build wget unzip python3 binutils
+
+      - name: Cache Android NDK r26b
+        uses: actions/cache@v4
+        with:
+          path: android-ndk-r26b
+          key: ndk-r26b-linux-x86_64
 
       - name: Setup Environment & Android NDK r26b
         run: |
-          wget -q https://dl.google.com/android/repository/android-ndk-r26b-linux.zip
-          unzip -q android-ndk-r26b-linux.zip
+          set -euxo pipefail
+          if [ ! -d "android-ndk-r26b" ]; then
+            wget -q https://dl.google.com/android/repository/android-ndk-r26b-linux.zip
+            unzip -q android-ndk-r26b-linux.zip
+          fi
 
           INSTALL_DIR="$GITHUB_WORKSPACE/build_assets"
           SRC_DIR="$GITHUB_WORKSPACE/build_sources"
@@ -29,7 +42,6 @@ jobs:
 
           mkdir -p "$SRC_DIR" "$INSTALL_DIR/lib/pkgconfig" "$INSTALL_DIR/include"
 
-          # Set Global Environment Variables untuk semua step di bawah
           echo "NDK_PATH=$GITHUB_WORKSPACE/android-ndk-r26b" >> $GITHUB_ENV
           echo "TOOLCHAIN=$TOOLCHAIN" >> $GITHUB_ENV
           echo "INSTALL_DIR=$INSTALL_DIR" >> $GITHUB_ENV
@@ -43,172 +55,166 @@ jobs:
           echo "CFLAGS=-O3 -fPIC -march=armv8-a+simd+crypto" >> $GITHUB_ENV
           echo "CXXFLAGS=-O3 -fPIC -march=armv8-a+simd+crypto" >> $GITHUB_ENV
 
-          # Wrapper symlink
-          mkdir -p $GITHUB_WORKSPACE/bin_wrapper
-          cd $GITHUB_WORKSPACE/bin_wrapper
-          ln -s $TOOLCHAIN/bin/llvm-ar aarch64-linux-android-ar
-          ln -s $TOOLCHAIN/bin/llvm-as aarch64-linux-android-as
-          ln -s $TOOLCHAIN/bin/llvm-ld aarch64-linux-android-ld
-          ln -s $TOOLCHAIN/bin/llvm-nm aarch64-linux-android-nm
-          ln -s $TOOLCHAIN/bin/llvm-ranlib aarch64-linux-android-ranlib
-          ln -s $TOOLCHAIN/bin/llvm-strip aarch64-linux-android-strip
-          ln -s $TOOLCHAIN/bin/llvm-strings aarch64-linux-android-strings
+          # Wrapper symlink (pakai ld.lld, bukan llvm-ld)
+          mkdir -p "$GITHUB_WORKSPACE/bin_wrapper"
+          cd "$GITHUB_WORKSPACE/bin_wrapper"
+          ln -sf "$TOOLCHAIN/bin/llvm-ar" aarch64-linux-android-ar
+          ln -sf "$TOOLCHAIN/bin/llvm-as" aarch64-linux-android-as
+          ln -sf "$TOOLCHAIN/bin/ld.lld" aarch64-linux-android-ld
+          ln -sf "$TOOLCHAIN/bin/llvm-nm" aarch64-linux-android-nm
+          ln -sf "$TOOLCHAIN/bin/llvm-ranlib" aarch64-linux-android-ranlib
+          ln -sf "$TOOLCHAIN/bin/llvm-strip" aarch64-linux-android-strip
+          ln -sf "$TOOLCHAIN/bin/llvm-strings" aarch64-linux-android-strings
           echo "$GITHUB_WORKSPACE/bin_wrapper" >> $GITHUB_PATH
 
-      # --- BUILD EXTERNAL LIBRARIES (18 LIBRARY) ---
+          "$GITHUB_WORKSPACE/bin_wrapper/aarch64-linux-android-ld" --version
 
-      - name: "1. Build zlib"
+      - name: Cache Static Libraries (build_assets)
+        id: cache-libs
+        uses: actions/cache@v4
+        with:
+          path: build_assets
+          key: ${{ env.LIBS_CACHE_KEY }}
+
+      # --- BUILD EXTERNAL LIBRARIES (10 LIBRARY STABIL) ---
+
+      - name: "1. Build zlib (v1.4)"
+        if: steps.cache-libs.outputs.cache-hit != 'true'
         run: |
           set -euxo pipefail
-          git clone --depth 1 https://github.com/madler/zlib.git "$SRC/zlib"
-          cd "$SRC/zlib" && ./configure --prefix="$PREFIX" --static
+          git clone --depth 1 --branch v1.4 https://github.com/madler/zlib.git "$SRC/zlib"
+          cd "$SRC/zlib"
+          AR=aarch64-linux-android-ar RANLIB=aarch64-linux-android-ranlib \
+            ./configure --prefix="$PREFIX" --static
           make -j$(nproc) && make install
 
-      - name: "2. Build libogg"
+      - name: "2. Build x265 (4.4 - Assembly ON, Fail-Fast)"
+        if: steps.cache-libs.outputs.cache-hit != 'true'
         run: |
           set -euxo pipefail
-          git clone --depth 1 https://github.com/xiph/ogg.git "$SRC/ogg"
-          cd "$SRC/ogg" && ./autogen.sh
-          ./configure --host="$HOST" --prefix="$PREFIX" --enable-static --disable-shared
-          make -j$(nproc) && make install
-
-      - name: "3. Build x264"
-        run: |
-          set -euxo pipefail
-          git clone --depth 1 https://code.videolan.org/videolan/x264.git "$SRC/x264"
-          cd "$SRC/x264"
-          ./configure --host="$HOST" --cross-prefix=aarch64-linux-android- --prefix="$PREFIX" --enable-static --enable-pic --disable-cli --sysroot=$TOOLCHAIN/sysroot
-          make -j$(nproc) && make install
-
-      - name: "4. Build x265"
-        run: |
-          set -euxo pipefail
-          git clone --depth 1 https://github.com/videolan/x265.git "$SRC/x265"
+          git clone --depth 1 --branch 4.4 https://github.com/Multicorewareinc/x265.git "$SRC/x265"
           cmake -G "Ninja" -S "$SRC/x265/source" -B "$SRC/x265/build" \
-            -DCMAKE_TOOLCHAIN_FILE=$NDK_PATH/build/cmake/android.toolchain.cmake \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_TOOLCHAIN_FILE="$NDK_PATH/build/cmake/android.toolchain.cmake" \
             -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-29 \
+            -DANDROID_STL=c++_static \
+            -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
+            -DCMAKE_ASM_FLAGS="-fPIC" \
             -DCMAKE_INSTALL_PREFIX="$PREFIX" -DCMAKE_INSTALL_LIBDIR=lib \
-            -DENABLE_SHARED=OFF -DENABLE_CLI=OFF -DEXPORT_C_API=ON -DENABLE_ASSEMBLY=OFF \
+            -DENABLE_SHARED=OFF -DENABLE_CLI=OFF -DEXPORT_C_API=ON \
+            -DENABLE_ASSEMBLY=ON -DENABLE_PIC=ON \
             -DCMAKE_POLICY_VERSION_MINIMUM=3.5
           ninja -C "$SRC/x265/build" install
-          printf "prefix=%s\nexec_prefix=\${prefix}\nlibdir=\${prefix}/lib\nincludedir=\${prefix}/include\n\nName: x265\nDescription: H.265/HEVC video encoder\nVersion: 3.5\nLibs: -L\${libdir} -lx265 -lc++_static -lc++abi -lm\nCflags: -I\${includedir}\n" "$PREFIX" > "$PREFIX/lib/pkgconfig/x265.pc"
+          printf "prefix=%s\nexec_prefix=\${prefix}\nlibdir=\${prefix}/lib\nincludedir=\${prefix}/include\n\nName: x265\nDescription: H.265/HEVC video encoder\nVersion: 4.4\nLibs: -L\${libdir} -lx265 -lc++_static -lc++abi -lm -ldl\nCflags: -I\${includedir}\n" "$PREFIX" > "$PREFIX/lib/pkgconfig/x265.pc"
 
-      - name: "5. Build SVT-AV1"
+      - name: "3. Build x264 (stable)"
+        if: steps.cache-libs.outputs.cache-hit != 'true'
         run: |
           set -euxo pipefail
-          git clone --depth 1 https://gitlab.com/AOMediaCodec/SVT-AV1.git "$SRC/SVT-AV1"
+          git clone --depth 1 --branch stable https://code.videolan.org/videolan/x264.git "$SRC/x264"
+          cd "$SRC/x264"
+          ./configure --host="$HOST" --cross-prefix=aarch64-linux-android- \
+            --prefix="$PREFIX" --enable-static --enable-pic --disable-cli \
+            --sysroot="$TOOLCHAIN/sysroot"
+          make -j$(nproc) && make install
+
+      - name: "4. Build SVT-AV1 (v4.3.1)"
+        if: steps.cache-libs.outputs.cache-hit != 'true'
+        run: |
+          set -euxo pipefail
+          git clone --depth 1 --branch v4.3.1 https://github.com/AOMediaCodec/SVT-AV1.git "$SRC/SVT-AV1"
           cmake -G "Ninja" -S "$SRC/SVT-AV1" -B "$SRC/SVT-AV1/build" \
-            -DCMAKE_TOOLCHAIN_FILE=$NDK_PATH/build/cmake/android.toolchain.cmake \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_TOOLCHAIN_FILE="$NDK_PATH/build/cmake/android.toolchain.cmake" \
             -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-29 \
+            -DANDROID_STL=c++_static \
+            -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
             -DCMAKE_INSTALL_PREFIX="$PREFIX" -DCMAKE_INSTALL_LIBDIR=lib \
             -DBUILD_SHARED_LIBS=OFF -DBUILD_APPS=OFF \
             -DCMAKE_POLICY_VERSION_MINIMUM=3.5
           ninja -C "$SRC/SVT-AV1/build" install
 
-      - name: "6. Build libaom"
+      - name: "5. Build libaom (v3.15.3 - AV1 & AVIF)"
+        if: steps.cache-libs.outputs.cache-hit != 'true'
         run: |
           set -euxo pipefail
-          git clone --depth 1 https://aomedia.googlesource.com/aom "$SRC/aom"
+          git clone --depth 1 --branch v3.15.3 https://aomedia.googlesource.com/aom "$SRC/aom"
           cmake -G "Ninja" -S "$SRC/aom" -B "$SRC/aom/build" \
-            -DCMAKE_TOOLCHAIN_FILE=$NDK_PATH/build/cmake/android.toolchain.cmake \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_TOOLCHAIN_FILE="$NDK_PATH/build/cmake/android.toolchain.cmake" \
             -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-29 \
+            -DANDROID_STL=c++_static \
+            -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
             -DCMAKE_INSTALL_PREFIX="$PREFIX" -DCMAKE_INSTALL_LIBDIR=lib \
-            -DENABLE_TESTS=OFF -DENABLE_EXAMPLES=OFF -DENABLE_TOOLS=OFF \
+            -DBUILD_SHARED_LIBS=OFF \
+            -DENABLE_TESTS=OFF -DENABLE_EXAMPLES=OFF -DENABLE_TOOLS=OFF -DENABLE_DOCS=OFF \
             -DCMAKE_POLICY_VERSION_MINIMUM=3.5
           ninja -C "$SRC/aom/build" install
-          printf "prefix=%s\nexec_prefix=\${prefix}\nlibdir=\${prefix}/lib\nincludedir=\${prefix}/include\n\nName: aom\nDescription: AV1 Video Codec Library\nVersion: 3.8.0\nLibs: -L\${libdir} -laom -lc++_static -lc++abi -lm\nCflags: -I\${includedir}\n" "$PREFIX" > "$PREFIX/lib/pkgconfig/aom.pc"
+          printf "prefix=%s\nexec_prefix=\${prefix}\nlibdir=\${prefix}/lib\nincludedir=\${prefix}/include\n\nName: aom\nDescription: AV1 Video Codec Library\nVersion: 3.15.3\nLibs: -L\${libdir} -laom -lc++_static -lc++abi -lm\nCflags: -I\${includedir}\n" "$PREFIX" > "$PREFIX/lib/pkgconfig/aom.pc"
 
-      - name: "7. Build libvpx"
+      - name: "6. Build libvpx (v1.17.0)"
+        if: steps.cache-libs.outputs.cache-hit != 'true'
         run: |
           set -euxo pipefail
-          git clone --depth 1 https://chromium.googlesource.com/webm/libvpx.git "$SRC/libvpx"
+          git clone --depth 1 --branch v1.17.0 https://chromium.googlesource.com/webm/libvpx.git "$SRC/libvpx"
           mkdir -p "$SRC/libvpx-b" && cd "$SRC/libvpx-b"
-          ../libvpx/configure --target=arm64-android-gcc --prefix="$PREFIX" --disable-shared --enable-static --disable-examples --enable-pic
+          ../libvpx/configure --target=arm64-android-gcc --prefix="$PREFIX" \
+            --disable-shared --enable-static \
+            --disable-examples --disable-unit-tests --disable-docs \
+            --enable-pic
           make -j$(nproc) && make install
 
-      - name: "8. Build mp3lame"
+      - name: "7. Build libwebp (v1.6.0)"
+        if: steps.cache-libs.outputs.cache-hit != 'true'
         run: |
           set -euxo pipefail
-          git clone --depth 1 https://github.com/lameproject/lame.git "$SRC/lame"
-          cd "$SRC/lame" && ./configure --host="$HOST" --prefix="$PREFIX" --enable-static --disable-shared --disable-frontend
+          git clone --depth 1 --branch v1.6.0 https://chromium.googlesource.com/webm/libwebp.git "$SRC/libwebp"
+          cd "$SRC/libwebp" && ./autogen.sh
+          ./configure --host="$HOST" --prefix="$PREFIX" --enable-static --disable-shared
+          make -j$(nproc) && make install
+          if [ ! -f "$PREFIX/lib/pkgconfig/libwebp.pc" ]; then
+            printf "prefix=%s\nexec_prefix=\${prefix}\nlibdir=\${prefix}/lib\nincludedir=\${prefix}/include\n\nName: libwebp\nDescription: WebP image codec\nVersion: 1.6.0\nLibs: -L\${libdir} -lwebp -lsharpyuv -lc++_static -lc++abi -lm\nCflags: -I\${includedir}\n" "$PREFIX" > "$PREFIX/lib/pkgconfig/libwebp.pc"
+          fi
+
+      - name: "8. Build opus (1.6.1)"
+        if: steps.cache-libs.outputs.cache-hit != 'true'
+        run: |
+          set -euxo pipefail
+          wget -q https://downloads.xiph.org/releases/opus/opus-1.6.1.tar.gz -O "$SRC/opus-1.6.1.tar.gz"
+          tar -xzf "$SRC/opus-1.6.1.tar.gz" -C "$SRC"
+          cd "$SRC/opus-1.6.1"
+          ./configure --host="$HOST" --prefix="$PREFIX" \
+            --enable-static --disable-shared --disable-doc --disable-extra-programs
           make -j$(nproc) && make install
 
-      - name: "9. Build opus"
+      - name: "9. Build fdk-aac & fdk-xhe-aac (v3.0.0)"
+        if: steps.cache-libs.outputs.cache-hit != 'true'
         run: |
           set -euxo pipefail
-          git clone --depth 1 https://github.com/xiph/opus.git "$SRC/opus"
-          cd "$SRC/opus" && ./autogen.sh && ./configure --host="$HOST" --prefix="$PREFIX" --enable-static --disable-shared
-          make -j$(nproc) && make install
-
-      - name: "10. Build vorbis"
-        run: |
-          set -euxo pipefail
-          git clone --depth 1 https://github.com/xiph/vorbis.git "$SRC/vorbis"
-          cd "$SRC/vorbis" && ./autogen.sh && ./configure --host="$HOST" --prefix="$PREFIX" --enable-static --disable-shared OGG_CFLAGS="-I$PREFIX/include" OGG_LIBS="-L$PREFIX/lib -logg"
-          make -j$(nproc) && make install
-
-      - name: "11. Build libwebp"
-        run: |
-          set -euxo pipefail
-          git clone --depth 1 https://chromium.googlesource.com/webm/libwebp.git "$SRC/libwebp"
-          cd "$SRC/libwebp" && ./autogen.sh && ./configure --host="$HOST" --prefix="$PREFIX" --enable-static --disable-shared
-          make -j$(nproc) && make install
-          printf "prefix=%s\nexec_prefix=\${prefix}\nlibdir=\${prefix}/lib\nincludedir=\${prefix}/include\n\nName: libwebp\nDescription: WebP image codec\nVersion: 1.3.2\nLibs: -L\${libdir} -lwebp -lsharpyuv -lc++_static -lc++abi -lm\nCflags: -I\${includedir}\n" "$PREFIX" > "$PREFIX/lib/pkgconfig/libwebp.pc"
-
-      - name: "12. Build fdk-aac"
-        run: |
-          set -euxo pipefail
-          git clone --depth 1 https://github.com/mstorsjo/fdk-aac.git "$SRC/fdk-aac"
-          cd "$SRC/fdk-aac" && ./autogen.sh && ./configure --host="$HOST" --prefix="$PREFIX" --enable-static --disable-shared
-          make -j$(nproc) && make install
-
-      - name: "13. Build rubberband"
-        run: |
-          set -euxo pipefail
-          git clone --depth 1 https://github.com/breakfastquay/rubberband.git "$SRC/rubberband"
-          cd "$SRC/rubberband"
-          $CXX $CXXFLAGS -I. -Isingle -c single/RubberBandSingle.cpp -o RubberBandSingle.o
-          aarch64-linux-android-ar rcs "$PREFIX/lib/librubberband.a" RubberBandSingle.o
-          aarch64-linux-android-ranlib "$PREFIX/lib/librubberband.a"
-          mkdir -p "$PREFIX/include/rubberband"
-          cp -r rubberband/* "$PREFIX/include/rubberband/"
-          printf "prefix=%s\nexec_prefix=\${prefix}\nlibdir=\${prefix}/lib\nincludedir=\${prefix}/include\n\nName: rubberband\nDescription: Audio time-stretching and pitch-shifting library\nVersion: 3.3.0\nLibs: -L\${libdir} -lrubberband -lc++_static -lc++abi -lm\nCflags: -I\${includedir}\n" "$PREFIX" > "$PREFIX/lib/pkgconfig/rubberband.pc"
-
-      - name: "15. Build libbs2b"
-        run: |
-          set -euxo pipefail
-          git clone --depth 1 https://github.com/alexmarsev/libbs2b.git "$SRC/libbs2b"
-          cd "$SRC/libbs2b/src"
-          $CC $CFLAGS -I. -c bs2b.c -o bs2b.o
-          $CXX $CXXFLAGS -I. -c bs2bclass.cpp -o bs2bclass.o
-          aarch64-linux-android-ar rcs "$PREFIX/lib/libbs2b.a" bs2b.o bs2bclass.o
-          aarch64-linux-android-ranlib "$PREFIX/lib/libbs2b.a"
-          mkdir -p "$PREFIX/include/bs2b"
-          cp bs2b.h bs2bclass.h bs2btypes.h bs2bversion.h "$PREFIX/include/bs2b/"
-          printf "prefix=%s\nexec_prefix=\${prefix}\nlibdir=\${prefix}/lib\nincludedir=\${prefix}/include\n\nName: libbs2b\nDescription: Bauer stereophonic-to-binaural DSP\nVersion: 3.1.0\nLibs: -L\${libdir} -lbs2b -lc++_static -lc++abi -lm\nCflags: -I\${includedir}/bs2b -I\${includedir}\n" "$PREFIX" > "$PREFIX/lib/pkgconfig/libbs2b.pc"
-
-      - name: "16. Build libmysofa"
-        run: |
-          set -euxo pipefail
-          git clone --depth 1 https://github.com/hoene/libmysofa.git "$SRC/libmysofa"
-          cmake -G "Ninja" -S "$SRC/libmysofa" -B "$SRC/libmysofa/build" \
-            -DCMAKE_TOOLCHAIN_FILE=$NDK_PATH/build/cmake/android.toolchain.cmake \
+          git clone --depth 1 --branch v3.0.0 https://github.com/mstorsjo/fdk-aac.git "$SRC/fdk-aac"
+          cmake -G "Ninja" -S "$SRC/fdk-aac" -B "$SRC/fdk-aac/build" \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_TOOLCHAIN_FILE="$NDK_PATH/build/cmake/android.toolchain.cmake" \
             -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-29 \
+            -DANDROID_STL=c++_static \
+            -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
             -DCMAKE_INSTALL_PREFIX="$PREFIX" -DCMAKE_INSTALL_LIBDIR=lib \
-            -DCMAKE_PREFIX_PATH="$PREFIX" \
-            -DZLIB_LIBRARY="$PREFIX/lib/libz.a" \
-            -DZLIB_INCLUDE_DIR="$PREFIX/include" \
-            -DBUILD_SHARED_LIBS=OFF -DBUILD_TESTS=OFF \
+            -DBUILD_SHARED_LIBS=OFF \
             -DCMAKE_POLICY_VERSION_MINIMUM=3.5
-          ninja -C "$SRC/libmysofa/build" install
+          ninja -C "$SRC/fdk-aac/build" install
+          ls -lh "$PREFIX/lib/"libfdk-*.a "$PREFIX/lib/pkgconfig/"fdk-*.pc
 
-      - name: "17. Build libsoxr"
+      - name: "10. Build libsoxr (0.1.3)"
+        if: steps.cache-libs.outputs.cache-hit != 'true'
         run: |
           set -euxo pipefail
-          git clone --depth 1 https://github.com/chirlu/soxr.git "$SRC/soxr"
+          git clone --depth 1 --branch 0.1.3 https://github.com/chirlu/soxr.git "$SRC/soxr"
           cmake -G "Ninja" -S "$SRC/soxr" -B "$SRC/soxr/build" \
-            -DCMAKE_TOOLCHAIN_FILE=$NDK_PATH/build/cmake/android.toolchain.cmake \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_TOOLCHAIN_FILE="$NDK_PATH/build/cmake/android.toolchain.cmake" \
             -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-29 \
+            -DANDROID_STL=c++_static \
+            -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
             -DCMAKE_INSTALL_PREFIX="$PREFIX" -DCMAKE_INSTALL_LIBDIR=lib \
             -DCMAKE_PREFIX_PATH="$PREFIX" \
             -DBUILD_SHARED_LIBS=OFF -DBUILD_TESTS=OFF -DBUILD_EXAMPLES=OFF \
@@ -219,43 +225,35 @@ jobs:
             printf "prefix=%s\nexec_prefix=\${prefix}\nlibdir=\${prefix}/lib\nincludedir=\${prefix}/include\n\nName: soxr\nDescription: High quality, one-dimensional sample-rate conversion library\nVersion: 0.1.3\nLibs: -L\${libdir} -lsoxr -lm\nCflags: -I\${includedir}\n" "$PREFIX" > "$PREFIX/lib/pkgconfig/soxr.pc"
           fi
 
-      - name: "18. Setup LADSPA Header"
-        run: |
-          set -euxo pipefail
-          curl -sSL https://raw.githubusercontent.com/swh/ladspa/master/ladspa.h -o "$PREFIX/include/ladspa.h"
+      # --- VALIDASI PKG-CONFIG SEBELUM COMPILE FFMPEG ---
 
-      - name: "19. Build chromaprint"
+      - name: Validate pkg-config Static Libs
         run: |
-          set -euxo pipefail
-          git clone --depth 1 https://github.com/acoustid/chromaprint.git "$SRC/chromaprint"
-          cmake -G "Ninja" -S "$SRC/chromaprint" -B "$SRC/chromaprint/build" \
-            -DCMAKE_TOOLCHAIN_FILE=$NDK_PATH/build/cmake/android.toolchain.cmake \
-            -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-29 \
-            -DCMAKE_INSTALL_PREFIX="$PREFIX" -DCMAKE_INSTALL_LIBDIR=lib \
-            -DCMAKE_PREFIX_PATH="$PREFIX" \
-            -DBUILD_SHARED_LIBS=OFF -DBUILD_TOOLS=OFF -DBUILD_TESTS=OFF \
-            -DFFT_LIB=kissfft \
-            -DKISSFFT_SOURCE_DIR="$SRC/chromaprint/src/3rdparty/kissfft" \
-            -DCMAKE_POLICY_VERSION_MINIMUM=3.5
-          ninja -C "$SRC/chromaprint/build" install
-          printf "prefix=%s\nexec_prefix=\${prefix}\nlibdir=\${prefix}/lib\nincludedir=\${prefix}/include\n\nName: libchromaprint\nDescription: Audio fingerprinting library\nVersion: 1.5.1\nLibs: -L\${libdir} -lchromaprint -lc++_static -lc++abi -lm\nCflags: -I\${includedir}\n" "$PREFIX" > "$PREFIX/lib/pkgconfig/libchromaprint.pc"
+          set -euo pipefail
+          export PKG_CONFIG_PATH="$INSTALL_DIR/lib/pkgconfig:$INSTALL_DIR/lib64/pkgconfig"
+          ls -lh "$INSTALL_DIR/lib/libz.a"
+          for pkg in x264 x265 SvtAv1Enc aom vpx libwebp opus fdk-aac fdk-xhe-aac soxr; do
+            echo "=== $pkg ==="
+            pkg-config --static --libs "$pkg"
+          done
 
-      # --- FFMPEG CORE BUILD ---
+      # --- FFMPEG CORE BUILD (n9.1 "Gauss") ---
 
-      - name: Build FFmpeg 9.0.2
+      - name: Build FFmpeg n9.1
         run: |
+          set -euo pipefail
           mkdir ffmpeg_source && cd ffmpeg_source
           git init -q
           git remote add origin https://github.com/FFmpeg/FFmpeg.git
-          git fetch --depth 1 origin tag n9.0.2
+          git fetch --depth 1 origin tag n9.1
           git checkout -q FETCH_HEAD
 
           export PKG_CONFIG_PATH="$INSTALL_DIR/lib/pkgconfig:$INSTALL_DIR/lib64/pkgconfig:${PKG_CONFIG_PATH:-}"
 
           ./configure \
             --target-os=android --arch=aarch64 --cpu=armv8-a --enable-cross-compile \
-            --cc=$TOOLCHAIN/bin/aarch64-linux-android29-clang \
-            --cxx=$TOOLCHAIN/bin/aarch64-linux-android29-clang++ \
+            --cc="$TOOLCHAIN/bin/aarch64-linux-android29-clang" \
+            --cxx="$TOOLCHAIN/bin/aarch64-linux-android29-clang++" \
             --ar=aarch64-linux-android-ar \
             --ranlib=aarch64-linux-android-ranlib \
             --strip=aarch64-linux-android-strip \
@@ -264,38 +262,55 @@ jobs:
             --extra-cxxflags="-I$INSTALL_DIR/include -fPIC" \
             --extra-ldflags="-L$INSTALL_DIR/lib -L$INSTALL_DIR/lib64 -static-libstdc++" \
             --extra-libs="-lc++_static -lc++abi -lm -ldl -lz -llog -landroid -pthread" \
-            --prefix=$INSTALL_DIR \
+            --prefix="$INSTALL_DIR" \
             --enable-static --disable-shared \
             --enable-asm --enable-neon \
             --enable-gpl --enable-nonfree \
             --enable-jni --enable-mediacodec \
             --enable-libx264 --enable-libx265 --enable-libsvtav1 \
-            --enable-libaom --enable-libvpx --enable-libmp3lame --enable-libopus \
-            --enable-libvorbis --enable-libwebp --enable-libfdk-aac \
-            --enable-librubberband \
-            --enable-libbs2b \
-            --enable-libmysofa \
+            --enable-libaom --enable-libvpx --enable-libwebp \
+            --enable-libopus --enable-libfdk-aac --enable-libfdk-xhe-aac \
             --enable-libsoxr \
-            --enable-ladspa \
-            --enable-chromaprint \
           || { echo "----- ffbuild/config.log (300 baris terakhir) -----"; [ -f ffbuild/config.log ] && tail -n 300 ffbuild/config.log || true; exit 1; }
+          # Catatan: kalau saat link muncul error "duplicate symbol" antara libfdk-aac.a & libfdk-xhe-aac.a,
+          # tambahkan -Wl,--allow-multiple-definition ke dalam --extra-ldflags di atas.
 
           make -j$(nproc)
-          $TOOLCHAIN/bin/llvm-strip ffmpeg
+          "$TOOLCHAIN/bin/llvm-strip" --strip-unneeded ffmpeg
+          ls -lh ffmpeg
 
-          # Kompresi 7z Super Kecil (Ultra Compression - LZMA2)
-          7z a -t7z -m0=lzma2 -mx=9 -mfb=64 -md=32m -ms=on ffmpeg_arm64_ultra.7z ffmpeg
-
-      - name: Verify Binary Dependencies
+      - name: Verify Binary Dependencies & Anti-libc++_shared Guard
         run: |
+          set -euo pipefail
           cd ffmpeg_source
           file ffmpeg
           echo "---- NEEDED shared libraries ----"
-          $TOOLCHAIN/bin/llvm-readelf -d ffmpeg | grep -E "NEEDED|SONAME" || true
+          NEEDED=$("$TOOLCHAIN/bin/llvm-readelf" -d ffmpeg | grep 'NEEDED' || true)
+          echo "$NEEDED"
+
+          BAD=0
+          while IFS= read -r line; do
+            [ -z "$line" ] && continue
+            lib=$(echo "$line" | sed -E 's/.*\[(.*)\].*/\1/')
+            case "$lib" in
+              libc.so|libm.so|libdl.so|libz.so|liblog.so|libandroid.so|libmediandk.so)
+                echo "OK: $lib"
+                ;;
+              *)
+                echo "ERROR: Library asing / non-Android terdeteksi: $lib"
+                BAD=1
+                ;;
+            esac
+          done <<< "$NEEDED"
+
+          if [ "$BAD" -ne 0 ]; then
+            echo "GAGAL: Ditemukan dependency yang berpotensi error di Termux/APK!"
+            exit 1
+          fi
 
       - name: Upload Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: ffmpeg-android-aarch64-ultra
-          path: ffmpeg_source/ffmpeg_arm64_ultra.7z
-          compression-level: 0
+          name: ffmpeg-android-aarch64-n9.1
+          path: ffmpeg_source/ffmpeg
+          compression-level: 9
