@@ -1,0 +1,79 @@
+name: Build libdav1d (Android arm64-v8a)
+
+on:
+  workflow_dispatch:
+    inputs:
+      dav1d_tag:
+        description: 'Branch atau tag versi dav1d (contoh: 1.5.0 atau master)'
+        required: false
+        default: 'master'
+
+env:
+  NDK_VERSION: "26.1.10909125"
+  MIN_SDK: "29"
+
+jobs:
+  build-dav1d:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Install Meson & Ninja
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y meson ninja-build
+
+      - name: Install Android NDK
+        run: |
+          SDK_ROOT="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          SDKMANAGER="$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager"
+          if [ ! -x "$SDKMANAGER" ]; then
+            SDKMANAGER="$(find "$SDK_ROOT/cmdline-tools" -name sdkmanager -type f | head -n 1)"
+          fi
+          yes | "$SDKMANAGER" --licenses > /dev/null || true
+          "$SDKMANAGER" --install "ndk;${NDK_VERSION}"
+          echo "ANDROID_NDK_HOME=${SDK_ROOT}/ndk/${NDK_VERSION}" >> "$GITHUB_ENV"
+
+      - name: Clone dav1d
+        run: |
+          TAG="${{ github.event.inputs.dav1d_tag }}"
+          git clone --depth 1 --branch "$TAG" https://code.videolan.org/videolan/dav1d.git
+
+      - name: Build libdav1d.so (arm64-v8a)
+        run: |
+          TOOLCHAIN="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
+
+          cat > android-arm64.txt <<EOF
+          [binaries]
+          c = '$TOOLCHAIN/aarch64-linux-android${MIN_SDK}-clang'
+          ar = '$TOOLCHAIN/llvm-ar'
+          strip = '$TOOLCHAIN/llvm-strip'
+
+          [host_machine]
+          system = 'android'
+          cpu_family = 'aarch64'
+          cpu = 'armv8-a'
+          endian = 'little'
+          EOF
+
+          meson setup dav1d/build dav1d \
+            --cross-file android-arm64.txt \
+            --buildtype=release \
+            --default-library=shared \
+            --strip \
+            -Denable_tools=false \
+            -Denable_tests=false \
+            -Denable_examples=false \
+            -Denable_docs=false
+
+          ninja -C dav1d/build
+          mkdir -p out
+          cp dav1d/build/src/libdav1d.so out/libdav1d.so
+          ls -lh out/libdav1d.so
+          file out/libdav1d.so
+
+      - name: Upload libdav1d Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: libdav1d-arm64-v8a
+          path: out/libdav1d.so
+          retention-days: 30
