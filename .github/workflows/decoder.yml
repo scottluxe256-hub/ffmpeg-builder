@@ -89,7 +89,7 @@ jobs:
           FFMPEG_MODULE_DIR="$(pwd)/media3/libraries/decoder_ffmpeg/src/main"
           rm -rf "${FFMPEG_MODULE_DIR}/jni/ffmpeg"
           mkdir -p "${FFMPEG_MODULE_DIR}/jni/ffmpeg/android-libs/arm64-v8a"
-          cp -r "$(pwd)/ffmpeg-out/arm64-v8a/include" "${FFMPEG_MODULE_DIR}/jni/ffmpeg/"
+          cp -r "$(pwd)/ffmpeg-out/arm64-v8a/include/"* "${FFMPEG_MODULE_DIR}/jni/ffmpeg/"
           cp "$(pwd)/ffmpeg-out/arm64-v8a/lib/"*.a "${FFMPEG_MODULE_DIR}/jni/ffmpeg/android-libs/arm64-v8a/"
 
           cd media3
