@@ -1,0 +1,632 @@
+name: Build FFmpeg + Media3 Decoder + dav1d (Android armeabi-v7a)
+
+on:
+  workflow_dispatch:
+    inputs:
+      dav1d_tag:
+        description: 'Tag/branch dav1d (contoh: 1.5.0)'
+        required: true
+        default: '1.5.0'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: android-armv7a-ffmpeg-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  ANDROID_ABI: armeabi-v7a
+  ANDROID_API: '29'
+  NDK_VERSION: '26.1.10909125' # Android NDK r26b
+  MEDIA3_TAG: '1.11.1'
+  FFMPEG_MAIN_TAG: 'n9.1'
+  # Media3 upstream documents FFmpeg 6.0 as its recommended baseline.
+  FFMPEG_MEDIA3_TAG: 'release/6.0'
+  DEBIAN_FRONTEND: noninteractive
+
+jobs:
+  build-android-armv7a:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Java 21
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Install build dependencies
+        run: |
+          set -euxo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential autoconf automake libtool pkg-config \
+            git yasm nasm texinfo cmake ninja-build meson \
+            wget unzip python3 binutils file ca-certificates
+
+      - name: Cache Android NDK r26b
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/android-ndk-r26b
+          key: android-ndk-r26b-linux-x86_64-${{ runner.os }}
+
+      - name: Setup Android NDK and ARMv7 toolchain
+        shell: bash
+        run: |
+          set -euxo pipefail
+
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          NDK_PATH="$SDK_ROOT/ndk/$NDK_VERSION"
+          NDK_CACHE="$RUNNER_TEMP/android-ndk-r26b"
+
+          if [ ! -d "$NDK_PATH" ]; then
+            mkdir -p "$SDK_ROOT/ndk" "$NDK_CACHE"
+            if [ ! -x "$NDK_CACHE/toolchains/llvm/prebuilt/linux-x86_64/bin/armv7a-linux-androideabi${ANDROID_API}-clang" ]; then
+              wget -q https://dl.google.com/android/repository/android-ndk-r26b-linux.zip \
+                -O "$RUNNER_TEMP/android-ndk-r26b-linux.zip"
+              unzip -q -o "$RUNNER_TEMP/android-ndk-r26b-linux.zip" -d "$RUNNER_TEMP"
+              rm -rf "$NDK_CACHE"
+              mv "$RUNNER_TEMP/android-ndk-r26b" "$NDK_CACHE"
+            fi
+            ln -s "$NDK_CACHE" "$NDK_PATH"
+          fi
+
+          TOOLCHAIN="$NDK_PATH/toolchains/llvm/prebuilt/linux-x86_64"
+          CC="$TOOLCHAIN/bin/armv7a-linux-androideabi${ANDROID_API}-clang"
+          CXX="$TOOLCHAIN/bin/armv7a-linux-androideabi${ANDROID_API}-clang++"
+          AR="$TOOLCHAIN/bin/llvm-ar"
+          RANLIB="$TOOLCHAIN/bin/llvm-ranlib"
+          STRIP="$TOOLCHAIN/bin/llvm-strip"
+          NM="$TOOLCHAIN/bin/llvm-nm"
+          HOST="arm-linux-androideabi"
+          PREFIX="$GITHUB_WORKSPACE/build_assets"
+          SRC="$GITHUB_WORKSPACE/build_sources"
+          WRAPPER="$GITHUB_WORKSPACE/bin_wrapper"
+
+          test -x "$CC"
+          test -x "$CXX"
+          mkdir -p "$PREFIX/lib/pkgconfig" "$PREFIX/include" "$SRC" "$WRAPPER"
+
+          # Some Autotools projects still look for GCC-named cross tools.
+          ln -sf "$CC" "$WRAPPER/${HOST}-gcc"
+          ln -sf "$CXX" "$WRAPPER/${HOST}-g++"
+          ln -sf "$AR" "$WRAPPER/${HOST}-ar"
+          ln -sf "$RANLIB" "$WRAPPER/${HOST}-ranlib"
+          ln -sf "$STRIP" "$WRAPPER/${HOST}-strip"
+          ln -sf "$NM" "$WRAPPER/${HOST}-nm"
+          ln -sf "$TOOLCHAIN/bin/ld.lld" "$WRAPPER/${HOST}-ld"
+
+          {
+            echo "ANDROID_HOME=$SDK_ROOT"
+            echo "ANDROID_NDK_HOME=$NDK_PATH"
+            echo "NDK_PATH=$NDK_PATH"
+            echo "TOOLCHAIN=$TOOLCHAIN"
+            echo "CC=$CC"
+            echo "CXX=$CXX"
+            echo "AR=$AR"
+            echo "RANLIB=$RANLIB"
+            echo "STRIP=$STRIP"
+            echo "NM=$NM"
+            echo "LD=$TOOLCHAIN/bin/ld.lld"
+            echo "HOST=$HOST"
+            echo "PREFIX=$PREFIX"
+            echo "SRC=$SRC"
+            echo "WRAPPER=$WRAPPER"
+            echo "PKG_CONFIG_LIBDIR=$PREFIX/lib/pkgconfig:$PREFIX/share/pkgconfig"
+            echo "CFLAGS=-O3 -fPIC -march=armv7-a -mfpu=neon -mfloat-abi=softfp"
+            echo "CXXFLAGS=-O3 -fPIC -march=armv7-a -mfpu=neon -mfloat-abi=softfp"
+            echo "LDFLAGS=-fuse-ld=lld"
+          } >> "$GITHUB_ENV"
+          echo "$WRAPPER" >> "$GITHUB_PATH"
+
+          "$CC" --version
+          "$TOOLCHAIN/bin/llvm-readelf" --version
+
+      - name: Cache static third-party libraries
+        id: cache-libs
+        uses: actions/cache@v4
+        with:
+          path: build_assets
+          key: android-libs-armeabi-v7a-api29-ndk26b-dav1d-${{ inputs.dav1d_tag }}-v1
+
+      # --------------------------------------------------------------------
+      # Third-party libraries. All static libraries are compiled for ARMv7.
+      # dav1d is built static for FFmpeg and shared as a separate deliverable.
+      # --------------------------------------------------------------------
+
+      - name: '1. Build zlib 1.4'
+        if: steps.cache-libs.outputs.cache-hit != 'true'
+        run: |
+          set -euxo pipefail
+          git clone --depth 1 --branch v1.4 https://github.com/madler/zlib.git "$SRC/zlib"
+          cd "$SRC/zlib"
+          CC="$CC" AR="$AR" RANLIB="$RANLIB" CFLAGS="$CFLAGS" \
+            ./configure --prefix="$PREFIX" --static
+          make -j"$(nproc)"
+          make install
+
+      - name: '2. Build x265 4.4'
+        if: steps.cache-libs.outputs.cache-hit != 'true'
+        run: |
+          set -euxo pipefail
+          git clone --depth 1 --branch 4.4 https://github.com/Multicorewareinc/x265.git "$SRC/x265"
+          cmake -G Ninja -S "$SRC/x265/source" -B "$SRC/x265/build" \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_TOOLCHAIN_FILE="$NDK_PATH/build/cmake/android.toolchain.cmake" \
+            -DANDROID_ABI="$ANDROID_ABI" \
+            -DANDROID_PLATFORM="android-$ANDROID_API" \
+            -DANDROID_ARM_NEON=ON \
+            -DANDROID_STL=c++_static \
+            -DCMAKE_C_FLAGS="$CFLAGS" \
+            -DCMAKE_CXX_FLAGS="$CXXFLAGS" \
+            -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
+            -DCMAKE_INSTALL_PREFIX="$PREFIX" \
+            -DCMAKE_INSTALL_LIBDIR=lib \
+            -DENABLE_SHARED=OFF \
+            -DENABLE_CLI=OFF \
+            -DEXPORT_C_API=ON \
+            -DENABLE_ASSEMBLY=OFF \
+            -DENABLE_PIC=ON \
+            -DCMAKE_POLICY_VERSION_MINIMUM=3.5
+          ninja -C "$SRC/x265/build" install
+          cat > "$PREFIX/lib/pkgconfig/x265.pc" <<EOF
+          prefix=$PREFIX
+          exec_prefix=\${prefix}
+          libdir=\${prefix}/lib
+          includedir=\${prefix}/include
+
+          Name: x265
+          Description: H.265/HEVC video encoder
+          Version: 4.4
+          Libs: -L\${libdir} -lx265 -lc++_static -lc++abi -lm -ldl
+          Cflags: -I\${includedir}
+          EOF
+
+      - name: '3. Build x264 stable'
+        if: steps.cache-libs.outputs.cache-hit != 'true'
+        run: |
+          set -euxo pipefail
+          git clone --depth 1 --branch stable https://code.videolan.org/videolan/x264.git "$SRC/x264"
+          cd "$SRC/x264"
+          PATH="$WRAPPER:$PATH" \
+          CC="$CC" AR="$AR" RANLIB="$RANLIB" STRIP="$STRIP" \
+            ./configure \
+              --host="$HOST" \
+              --cross-prefix="$WRAPPER/${HOST}-" \
+              --prefix="$PREFIX" \
+              --enable-static --enable-pic --disable-cli \
+              --disable-asm \
+              --sysroot="$TOOLCHAIN/sysroot"
+          make -j"$(nproc)"
+          make install
+
+      - name: '4. Build SVT-AV1 4.3.1'
+        if: steps.cache-libs.outputs.cache-hit != 'true'
+        run: |
+          set -euxo pipefail
+          git clone --depth 1 --branch v4.3.1 https://github.com/AOMediaCodec/SVT-AV1.git "$SRC/SVT-AV1"
+          cmake -G Ninja -S "$SRC/SVT-AV1" -B "$SRC/SVT-AV1/build" \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_TOOLCHAIN_FILE="$NDK_PATH/build/cmake/android.toolchain.cmake" \
+            -DANDROID_ABI="$ANDROID_ABI" \
+            -DANDROID_PLATFORM="android-$ANDROID_API" \
+            -DANDROID_ARM_NEON=ON \
+            -DANDROID_STL=c++_static \
+            -DCMAKE_SYSTEM_PROCESSOR=arm \
+            -DCMAKE_C_FLAGS="$CFLAGS" \
+            -DCMAKE_CXX_FLAGS="$CXXFLAGS" \
+            -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
+            -DCMAKE_INSTALL_PREFIX="$PREFIX" \
+            -DCMAKE_INSTALL_LIBDIR=lib \
+            -DBUILD_SHARED_LIBS=OFF \
+            -DBUILD_APPS=OFF \
+            -DENABLE_NASM=OFF \
+            -DENABLE_AVX512=OFF \
+            -DCMAKE_POLICY_VERSION_MINIMUM=3.5
+          cmake --build "$SRC/SVT-AV1/build" --parallel "$(nproc)"
+          cmake --install "$SRC/SVT-AV1/build"
+
+      - name: '5. Build libaom 3.15.3 (encoder only)'
+        if: steps.cache-libs.outputs.cache-hit != 'true'
+        run: |
+          set -euxo pipefail
+          git clone --depth 1 --branch v3.15.3 https://aomedia.googlesource.com/aom "$SRC/aom"
+          cmake -G Ninja -S "$SRC/aom" -B "$SRC/aom/build" \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_TOOLCHAIN_FILE="$NDK_PATH/build/cmake/android.toolchain.cmake" \
+            -DANDROID_ABI="$ANDROID_ABI" \
+            -DANDROID_PLATFORM="android-$ANDROID_API" \
+            -DANDROID_ARM_NEON=ON \
+            -DANDROID_STL=c++_static \
+            -DCMAKE_C_FLAGS="$CFLAGS" \
+            -DCMAKE_CXX_FLAGS="$CXXFLAGS" \
+            -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
+            -DCMAKE_INSTALL_PREFIX="$PREFIX" \
+            -DCMAKE_INSTALL_LIBDIR=lib \
+            -DBUILD_SHARED_LIBS=OFF \
+            -DCONFIG_AV1_DECODER=0 \
+            -DCONFIG_AV1_ENCODER=1 \
+            -DENABLE_TESTS=OFF -DENABLE_EXAMPLES=OFF \
+            -DENABLE_TOOLS=OFF -DENABLE_DOCS=OFF \
+            -DCMAKE_POLICY_VERSION_MINIMUM=3.5
+          ninja -C "$SRC/aom/build" install
+          cat > "$PREFIX/lib/pkgconfig/aom.pc" <<EOF
+          prefix=$PREFIX
+          exec_prefix=\${prefix}
+          libdir=\${prefix}/lib
+          includedir=\${prefix}/include
+
+          Name: aom
+          Description: AV1 Video Codec Library
+          Version: 3.15.3
+          Libs: -L\${libdir} -laom -lc++_static -lc++abi -lm
+          Cflags: -I\${includedir}
+          EOF
+
+      - name: '6. Build libvpx 1.17.0 (VP9 only)'
+        if: steps.cache-libs.outputs.cache-hit != 'true'
+        run: |
+          set -euxo pipefail
+          git clone --depth 1 --branch v1.17.0 https://chromium.googlesource.com/webm/libvpx.git "$SRC/libvpx"
+          mkdir -p "$SRC/libvpx-build"
+          cd "$SRC/libvpx-build"
+          PATH="$WRAPPER:$PATH" CC="$CC" CXX="$CXX" AR="$AR" LD="$LD" STRIP="$STRIP" NM="$NM" \
+            "$SRC/libvpx/configure" \
+              --target=armv7-android-gcc \
+              --sdk-path="$NDK_PATH" \
+              --prefix="$PREFIX" \
+              --disable-shared --enable-static \
+              --disable-vp8 \
+              --disable-examples --disable-unit-tests --disable-docs \
+              --enable-pic
+          make -j"$(nproc)"
+          make install
+
+      - name: '7. Build libwebp 1.6.0'
+        if: steps.cache-libs.outputs.cache-hit != 'true'
+        run: |
+          set -euxo pipefail
+          git clone --depth 1 --branch v1.6.0 https://chromium.googlesource.com/webm/libwebp.git "$SRC/libwebp"
+          cd "$SRC/libwebp"
+          ./autogen.sh
+          CC="$CC" CXX="$CXX" AR="$AR" RANLIB="$RANLIB" \
+            CFLAGS="$CFLAGS" CXXFLAGS="$CXXFLAGS" LDFLAGS="$LDFLAGS" \
+            ./configure --host="$HOST" --prefix="$PREFIX" \
+              --enable-static --disable-shared
+          make -j"$(nproc)"
+          make install
+          if [ ! -f "$PREFIX/lib/pkgconfig/libwebp.pc" ]; then
+            cat > "$PREFIX/lib/pkgconfig/libwebp.pc" <<EOF
+          prefix=$PREFIX
+          exec_prefix=\${prefix}
+          libdir=\${prefix}/lib
+          includedir=\${prefix}/include
+
+          Name: libwebp
+          Description: WebP image codec
+          Version: 1.6.0
+          Libs: -L\${libdir} -lwebp -lsharpyuv -lm
+          Cflags: -I\${includedir}
+          EOF
+          fi
+
+      - name: '8. Build opus 1.6.1'
+        if: steps.cache-libs.outputs.cache-hit != 'true'
+        run: |
+          set -euxo pipefail
+          wget -q https://downloads.xiph.org/releases/opus/opus-1.6.1.tar.gz \
+            -O "$SRC/opus-1.6.1.tar.gz"
+          tar -xzf "$SRC/opus-1.6.1.tar.gz" -C "$SRC"
+          cd "$SRC/opus-1.6.1"
+          CC="$CC" AR="$AR" RANLIB="$RANLIB" \
+            CFLAGS="$CFLAGS" LDFLAGS="$LDFLAGS" \
+            ./configure --host="$HOST" --prefix="$PREFIX" \
+              --enable-static --disable-shared \
+              --disable-doc --disable-extra-programs
+          make -j"$(nproc)"
+          make install
+
+      - name: '9. Build fdk-aac and fdk-xhe-aac 3.0.0'
+        if: steps.cache-libs.outputs.cache-hit != 'true'
+        run: |
+          set -euxo pipefail
+          git clone --depth 1 --branch v3.0.0 https://github.com/mstorsjo/fdk-aac.git "$SRC/fdk-aac"
+          cmake -G Ninja -S "$SRC/fdk-aac" -B "$SRC/fdk-aac/build" \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_TOOLCHAIN_FILE="$NDK_PATH/build/cmake/android.toolchain.cmake" \
+            -DANDROID_ABI="$ANDROID_ABI" \
+            -DANDROID_PLATFORM="android-$ANDROID_API" \
+            -DANDROID_ARM_NEON=ON \
+            -DANDROID_STL=c++_static \
+            -DCMAKE_C_FLAGS="$CFLAGS" \
+            -DCMAKE_CXX_FLAGS="$CXXFLAGS" \
+            -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
+            -DCMAKE_INSTALL_PREFIX="$PREFIX" \
+            -DCMAKE_INSTALL_LIBDIR=lib \
+            -DBUILD_SHARED_LIBS=OFF \
+            -DCMAKE_POLICY_VERSION_MINIMUM=3.5
+          ninja -C "$SRC/fdk-aac/build" install
+          ls -lh "$PREFIX/lib/"libfdk-*.a
+
+      - name: '10. Build libsoxr 0.1.3'
+        if: steps.cache-libs.outputs.cache-hit != 'true'
+        run: |
+          set -euxo pipefail
+          git clone --depth 1 --branch 0.1.3 https://github.com/chirlu/soxr.git "$SRC/soxr"
+          cmake -G Ninja -S "$SRC/soxr" -B "$SRC/soxr/build" \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_TOOLCHAIN_FILE="$NDK_PATH/build/cmake/android.toolchain.cmake" \
+            -DANDROID_ABI="$ANDROID_ABI" \
+            -DANDROID_PLATFORM="android-$ANDROID_API" \
+            -DANDROID_ARM_NEON=ON \
+            -DANDROID_STL=c++_static \
+            -DCMAKE_C_FLAGS="$CFLAGS" \
+            -DCMAKE_CXX_FLAGS="$CXXFLAGS" \
+            -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
+            -DCMAKE_INSTALL_PREFIX="$PREFIX" \
+            -DCMAKE_INSTALL_LIBDIR=lib \
+            -DCMAKE_PREFIX_PATH="$PREFIX" \
+            -DBUILD_SHARED_LIBS=OFF \
+            -DBUILD_TESTS=OFF -DBUILD_EXAMPLES=OFF \
+            -DWITH_OPENMP=OFF -DWITH_PTHREADS=ON \
+            -DCMAKE_POLICY_VERSION_MINIMUM=3.5
+          ninja -C "$SRC/soxr/build" install
+
+      - name: '11. Build dav1d static + shared'
+        if: steps.cache-libs.outputs.cache-hit != 'true'
+        env:
+          DAV1D_TAG: ${{ inputs.dav1d_tag }}
+        run: |
+          set -euxo pipefail
+          git clone --depth 1 --branch "$DAV1D_TAG" \
+            https://code.videolan.org/videolan/dav1d.git "$SRC/dav1d"
+
+          cat > "$SRC/dav1d/android-armv7.txt" <<EOF
+          [binaries]
+          c = '$CC'
+          ar = '$AR'
+          strip = '$STRIP'
+          pkgconfig = 'pkg-config'
+
+          [built-in options]
+          c_args = ['-O3', '-fPIC', '-march=armv7-a', '-mfpu=neon', '-mfloat-abi=softfp']
+          c_link_args = ['-fuse-ld=lld']
+
+          [properties]
+          needs_exe_wrapper = true
+
+          [host_machine]
+          system = 'android'
+          cpu_family = 'arm'
+          cpu = 'armv7a'
+          endian = 'little'
+          EOF
+
+          meson setup "$SRC/dav1d/build-static" "$SRC/dav1d" \
+            --cross-file "$SRC/dav1d/android-armv7.txt" \
+            --buildtype=release --default-library=static \
+            --prefix="$PREFIX" --libdir=lib \
+            -Denable_tools=false -Denable_tests=false \
+            -Denable_examples=false -Denable_docs=false
+          ninja -C "$SRC/dav1d/build-static"
+          meson install -C "$SRC/dav1d/build-static"
+
+          SHARED_PREFIX="$PREFIX/dav1d-shared-install"
+          meson setup "$SRC/dav1d/build-shared" "$SRC/dav1d" \
+            --cross-file "$SRC/dav1d/android-armv7.txt" \
+            --buildtype=release --default-library=shared \
+            --prefix="$SHARED_PREFIX" --libdir=lib \
+            -Denable_tools=false -Denable_tests=false \
+            -Denable_examples=false -Denable_docs=false
+          ninja -C "$SRC/dav1d/build-shared"
+          meson install -C "$SRC/dav1d/build-shared"
+
+      - name: Validate static pkg-config dependencies
+        run: |
+          set -euxo pipefail
+          export PKG_CONFIG_LIBDIR="$PREFIX/lib/pkgconfig:$PREFIX/share/pkgconfig"
+          test -s "$PREFIX/lib/libz.a"
+          for pkg in x264 x265 SvtAv1Enc aom vpx libwebp opus fdk-aac fdk-xhe-aac soxr dav1d; do
+            echo "===== $pkg ====="
+            pkg-config --static --cflags --libs "$pkg"
+          done
+
+      # --------------------------------------------------------------------
+      # FFmpeg command-line binary with the external codec libraries above.
+      # --------------------------------------------------------------------
+
+      - name: Build FFmpeg main n9.1 (ARMv7)
+        run: |
+          set -euxo pipefail
+          FFMPEG_DIR="$GITHUB_WORKSPACE/ffmpeg-main"
+          mkdir -p "$FFMPEG_DIR"
+          git -C "$FFMPEG_DIR" init -q
+          git -C "$FFMPEG_DIR" remote add origin https://github.com/FFmpeg/FFmpeg.git
+          git -C "$FFMPEG_DIR" fetch --depth 1 origin "refs/tags/$FFMPEG_MAIN_TAG"
+          git -C "$FFMPEG_DIR" checkout -q FETCH_HEAD
+
+          cd "$FFMPEG_DIR"
+          export PKG_CONFIG_LIBDIR="$PREFIX/lib/pkgconfig:$PREFIX/share/pkgconfig"
+          export PKG_CONFIG_PATH="$PKG_CONFIG_LIBDIR"
+
+          ./configure \
+            --prefix="$GITHUB_WORKSPACE/ffmpeg-main-out" \
+            --target-os=android --arch=arm --cpu=armv7-a \
+            --enable-cross-compile \
+            --cc="$CC" --cxx="$CXX" \
+            --ar="$AR" --ranlib="$RANLIB" --strip="$STRIP" \
+            --nm="$NM" --pkg-config=pkg-config --pkg-config-flags=--static \
+            --extra-cflags="-I$PREFIX/include -fPIC -march=armv7-a -mfpu=neon -mfloat-abi=softfp" \
+            --extra-cxxflags="-I$PREFIX/include -fPIC -march=armv7-a -mfpu=neon -mfloat-abi=softfp" \
+            --extra-ldflags="-L$PREFIX/lib -fuse-ld=lld" \
+            --extra-libs="-lc++_static -lc++abi -lm -ldl -lz -llog -landroid -lmediandk -pthread" \
+            --enable-static --disable-shared \
+            --enable-small --enable-pic \
+            --enable-asm --enable-neon \
+            --enable-gpl --enable-nonfree \
+            --enable-jni --enable-mediacodec \
+            --enable-zlib \
+            --disable-doc --disable-debug \
+            --disable-avdevice --disable-network \
+            --disable-encoders --disable-decoders \
+            --enable-libx264 --enable-libx265 --enable-libsvtav1 \
+            --enable-libaom --enable-libvpx --enable-libwebp \
+            --enable-libopus --enable-libfdk-aac --enable-libfdk-xhe-aac \
+            --enable-libsoxr --enable-libdav1d \
+            --enable-encoder=libx264,libx265,libsvtav1,libaom_av1,libvpx_vp9,libwebp,libopus,libfdk_aac,libfdk_xhe_aac,h264_mediacodec,hevc_mediacodec,av1_mediacodec,vp9_mediacodec,aac,flac,alac,ac3,eac3,mp3,pcm_s16le,pcm_s24le,pcm_s32le,pcm_f32le,mjpeg,png \
+            --enable-decoder=h264,hevc,av1,vp9,libdav1d,h264_mediacodec,hevc_mediacodec,av1_mediacodec,vp9_mediacodec,mjpeg,png,webp,aac,opus,vorbis,mp3,flac,alac,ac3,eac3,pcm_s16le,pcm_s24le,pcm_s32le,pcm_f32le,pcm_s16be,pcm_s24be,pcm_s32be \
+            || { echo '===== ffbuild/config.log (last 250 lines) ====='; tail -n 250 ffbuild/config.log || true; exit 1; }
+
+          make -j"$(nproc)"
+          "$STRIP" --strip-unneeded ffmpeg
+          mkdir -p "$GITHUB_WORKSPACE/dist/ffmpeg"
+          cp ffmpeg "$GITHUB_WORKSPACE/dist/ffmpeg/ffmpeg"
+          file "$GITHUB_WORKSPACE/dist/ffmpeg/ffmpeg"
+          ls -lh "$GITHUB_WORKSPACE/dist/ffmpeg/ffmpeg"
+
+      - name: Verify FFmpeg binary is 32-bit ARM and has no unexpected dependencies
+        run: |
+          set -euo pipefail
+          BIN="$GITHUB_WORKSPACE/dist/ffmpeg/ffmpeg"
+          READELF="$TOOLCHAIN/bin/llvm-readelf"
+
+          HEADER="$("$READELF" -h "$BIN")"
+          echo "$HEADER"
+          grep -q 'Class:.*ELF32' <<< "$HEADER"
+          grep -q 'Machine:.*ARM' <<< "$HEADER"
+
+          echo '===== NEEDED shared libraries ====='
+          NEEDED="$("$READELF" -d "$BIN" | grep 'NEEDED' || true)"
+          echo "$NEEDED"
+          BAD=0
+          while IFS= read -r line; do
+            [ -z "$line" ] && continue
+            lib="$(sed -E 's/.*\[(.*)\].*/\1/' <<< "$line")"
+            case "$lib" in
+              libc.so|libm.so|libdl.so|libz.so|liblog.so|libandroid.so|libmediandk.so)
+                echo "OK: $lib" ;;
+              *)
+                echo "ERROR: unexpected dependency: $lib"
+                BAD=1 ;;
+            esac
+          done <<< "$NEEDED"
+          [ "$BAD" -eq 0 ]
+
+      # --------------------------------------------------------------------
+      # Media3 FFmpeg audio decoder. This is deliberately a separate FFmpeg
+      # build because Media3 needs its own JNI-compatible audio-only libraries.
+      # --------------------------------------------------------------------
+
+      - name: Build Media3 FFmpeg audio libraries (ARMv7)
+        run: |
+          set -euxo pipefail
+          git clone --depth 1 --branch "$MEDIA3_TAG" \
+            https://github.com/androidx/media.git "$GITHUB_WORKSPACE/media3"
+          git clone --depth 1 --branch "$FFMPEG_MEDIA3_TAG" \
+            https://github.com/FFmpeg/FFmpeg.git "$GITHUB_WORKSPACE/ffmpeg-media3"
+
+          MEDIA3_FFMPEG_OUT="$GITHUB_WORKSPACE/ffmpeg-media3-out"
+          mkdir -p "$MEDIA3_FFMPEG_OUT"
+          cd "$GITHUB_WORKSPACE/ffmpeg-media3"
+
+          ENABLED_DECODERS='alac,ac3,eac3,flac,pcm_s16le,pcm_s24le,pcm_s32le,pcm_f32le,pcm_s16be,pcm_s24be,pcm_s32be,aac,mp3,opus,vorbis'
+
+          ./configure \
+            --prefix="$MEDIA3_FFMPEG_OUT" \
+            --target-os=android --arch=arm --cpu=armv7-a \
+            --cc="$CC" --cxx="$CXX" \
+            --ar="$AR" --nm="$NM" --ranlib="$RANLIB" --strip="$STRIP" \
+            --sysroot="$TOOLCHAIN/sysroot" \
+            --extra-cflags="-fPIC -march=armv7-a -mfpu=neon -mfloat-abi=softfp" \
+            --extra-ldflags='-fuse-ld=lld' \
+            --enable-cross-compile \
+            --enable-static --disable-shared \
+            --disable-programs --disable-doc --disable-network --disable-iconv \
+            --disable-everything \
+            --disable-avdevice --disable-avfilter --disable-avformat --disable-swscale \
+            --disable-postproc --disable-symver --disable-v4l2-m2m --disable-vulkan \
+            --extra-ldexeflags=-pie \
+            --enable-swresample --enable-avcodec --enable-avutil \
+            --enable-decoder="$ENABLED_DECODERS" \
+            --enable-pic --enable-small \
+            || { echo '===== Media3 ffbuild/config.log (last 150 lines) ====='; tail -n 150 ffbuild/config.log || true; exit 1; }
+
+          make -j"$(nproc)"
+          make install
+
+      - name: Link FFmpeg libraries into Media3 and build AAR
+        run: |
+          set -euxo pipefail
+          FFMPEG_MODULE_DIR="$GITHUB_WORKSPACE/media3/libraries/decoder_ffmpeg/src/main"
+          FFMPEG_JNI_DIR="$FFMPEG_MODULE_DIR/jni"
+          test -d "$FFMPEG_JNI_DIR"
+
+          rm -rf "$FFMPEG_JNI_DIR/ffmpeg"
+          mkdir -p "$FFMPEG_JNI_DIR/ffmpeg/android-libs/$ANDROID_ABI"
+          cp -a "$GITHUB_WORKSPACE/ffmpeg-media3-out/include/." "$FFMPEG_JNI_DIR/ffmpeg/"
+          cp "$GITHUB_WORKSPACE/ffmpeg-media3-out/lib/"*.a \
+            "$FFMPEG_JNI_DIR/ffmpeg/android-libs/$ANDROID_ABI/"
+
+          cd "$GITHUB_WORKSPACE/media3"
+          ./gradlew --no-daemon --stacktrace \
+            :lib-decoder-ffmpeg:assembleRelease \
+            -Pandroid.injected.build.abi="$ANDROID_ABI"
+
+          AAR="$(find libraries/decoder_ffmpeg -type f -path '*/outputs/aar/*release.aar' -print -quit)"
+          test -n "$AAR"
+          mkdir -p "$GITHUB_WORKSPACE/dist/media3"
+          cp "$AAR" "$GITHUB_WORKSPACE/dist/media3/"
+
+          echo '===== Verify AAR contains a 32-bit ARM JNI library ====='
+          unzip -l "$AAR" | grep 'jni/armeabi-v7a/libffmpegJNI.so'
+          JNI_CHECK="$GITHUB_WORKSPACE/media3-jni-check.so"
+          unzip -p "$AAR" jni/armeabi-v7a/libffmpegJNI.so > "$JNI_CHECK"
+          JNI_HEADER="$("$TOOLCHAIN/bin/llvm-readelf" -h "$JNI_CHECK")"
+          grep -q 'Class:.*ELF32' <<< "$JNI_HEADER"
+          grep -q 'Machine:.*ARM' <<< "$JNI_HEADER"
+          rm -f "$JNI_CHECK"
+
+      - name: Collect dav1d shared library and build manifest
+        env:
+          DAV1D_TAG: ${{ inputs.dav1d_tag }}
+        run: |
+          set -euxo pipefail
+          SHARED_LIB="$PREFIX/dav1d-shared-install/lib/libdav1d.so"
+          test -f "$SHARED_LIB"
+          mkdir -p "$GITHUB_WORKSPACE/dist/dav1d"
+          cp -a "$PREFIX/dav1d-shared-install/lib/libdav1d.so"* "$GITHUB_WORKSPACE/dist/dav1d/"
+
+          HEADER="$("$TOOLCHAIN/bin/llvm-readelf" -h "$GITHUB_WORKSPACE/dist/dav1d/libdav1d.so")"
+          grep -q 'Class:.*ELF32' <<< "$HEADER"
+          grep -q 'Machine:.*ARM' <<< "$HEADER"
+
+          cat > "$GITHUB_WORKSPACE/dist/build-info.txt" <<EOF
+          Android ABI: $ANDROID_ABI
+          Android API: $ANDROID_API
+          NDK: r26b ($NDK_VERSION)
+          Media3: $MEDIA3_TAG
+          FFmpeg main: $FFMPEG_MAIN_TAG
+          FFmpeg Media3: $FFMPEG_MEDIA3_TAG
+          dav1d: $DAV1D_TAG
+          Outputs:
+            ffmpeg/ffmpeg
+            media3/*.aar
+            dav1d/libdav1d.so
+          EOF
+
+          (cd "$GITHUB_WORKSPACE/dist" && sha256sum ffmpeg/ffmpeg media3/*.aar dav1d/libdav1d.so > SHA256SUMS.txt)
+          find "$GITHUB_WORKSPACE/dist" -maxdepth 3 -type f -print -exec ls -lh {} \;
+
+      - name: Upload combined Android ARMv7 artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-armeabi-v7a-ffmpeg-media3-dav1d
+          path: dist/
+          if-no-files-found: error
+          compression-level: 9
+          retention-days: 30
