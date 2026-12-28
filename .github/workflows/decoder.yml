@@ -1,149 +1,93 @@
-name: Build FFmpeg Decoder-Only Android ARM64
+name: Build Media3 FFmpeg Audio Decoder (arm64-v8a)
 
 on:
   workflow_dispatch:
 
+env:
+  NDK_VERSION: "27.2.12479018"
+  MEDIA3_TAG: "1.11.1"
+  FFMPEG_TAG: "n7.1"
+  MIN_API: "29"
+
 jobs:
-  build-ffmpeg-dec:
+  build-audio-aar:
     runs-on: ubuntu-latest
-    timeout-minutes: 60
 
     steps:
-      - name: Checkout Repository
-        uses: actions/checkout@v4
-
-      - name: Install Build Dependencies
-        run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq build-essential pkg-config git yasm nasm wget unzip binutils
-
-      - name: Cache Android NDK r26b
-        uses: actions/cache@v4
+      - name: Setup Java 21
+        uses: actions/setup-java@v5
         with:
-          path: android-ndk-r26b
-          key: ndk-r26b-linux-x86_64
+          distribution: temurin
+          java-version: "21"
 
-      - name: Setup Environment & Android NDK r26b
+      - name: Install Build Tools
         run: |
-          set -euxo pipefail
-          if [ ! -d "android-ndk-r26b" ]; then
-            wget -q https://dl.google.com/android/repository/android-ndk-r26b-linux.zip
-            unzip -q android-ndk-r26b-linux.zip
-          fi
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends git make nasm yasm pkg-config python3
 
-          INSTALL_DIR="$GITHUB_WORKSPACE/ffmpeg_dec_out"
-          TOOLCHAIN="$GITHUB_WORKSPACE/android-ndk-r26b/toolchains/llvm/prebuilt/linux-x86_64"
-
-          mkdir -p "$INSTALL_DIR"
-          mkdir -p "$GITHUB_WORKSPACE/bin_wrapper"
-          cd "$GITHUB_WORKSPACE/bin_wrapper"
-          ln -sf "$TOOLCHAIN/bin/llvm-ar" aarch64-linux-android-ar
-          ln -sf "$TOOLCHAIN/bin/llvm-as" aarch64-linux-android-as
-          ln -sf "$TOOLCHAIN/bin/ld.lld" aarch64-linux-android-ld
-          ln -sf "$TOOLCHAIN/bin/llvm-nm" aarch64-linux-android-nm
-          ln -sf "$TOOLCHAIN/bin/llvm-ranlib" aarch64-linux-android-ranlib
-          ln -sf "$TOOLCHAIN/bin/llvm-strip" aarch64-linux-android-strip
-
-          echo "TOOLCHAIN=$TOOLCHAIN" >> "$GITHUB_ENV"
-          echo "INSTALL_DIR=$INSTALL_DIR" >> "$GITHUB_ENV"
-          echo "$GITHUB_WORKSPACE/bin_wrapper" >> "$GITHUB_PATH"
-
-      - name: Build FFmpeg n9.1 Decoder-Only (arm64-v8a)
+      - name: Clone Media3 & FFmpeg
         run: |
-          set -euo pipefail
-          mkdir -p ffmpeg_source && cd ffmpeg_source
-          git init -q
-          git remote add origin https://github.com/FFmpeg/FFmpeg.git
-          git fetch --depth 1 origin tag n9.1
-          git checkout -q FETCH_HEAD
+          git clone --depth 1 --branch "${MEDIA3_TAG}" https://github.com/androidx/media.git media3
+          git clone --depth 1 --branch "${FFMPEG_TAG}" https://github.com/FFmpeg/FFmpeg.git ffmpeg
 
-          # Semua decoder, demuxer, parser & protocol lokal aktif (anti ERR_OPEN_INPUT)
-          # Hanya buang encoder, muxer, CLI tools, doc, & network
+      - name: Build FFmpeg Audio-Only (arm64-v8a)
+        run: |
+          SDK_ROOT="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          NDK_PATH="${SDK_ROOT}/ndk/${NDK_VERSION}"
+          TOOLCHAIN="${NDK_PATH}/toolchains/llvm/prebuilt/linux-x86_64"
+          SYSROOT="${TOOLCHAIN}/sysroot"
+
+          ENABLED_DECODERS="alac,ac3,eac3,flac,pcm_s16le,pcm_s24le,pcm_s32le,pcm_f32le,pcm_s16be,pcm_s24be,pcm_s32be,aac,mp3,opus,vorbis"
+
+          cd ffmpeg
           ./configure \
+            --prefix="$(pwd)/../ffmpeg-out/arm64-v8a" \
             --target-os=android \
             --arch=aarch64 \
             --cpu=armv8-a \
+            --cc="${TOOLCHAIN}/bin/aarch64-linux-android${MIN_API}-clang" \
+            --cxx="${TOOLCHAIN}/bin/aarch64-linux-android${MIN_API}-clang++" \
+            --ar="${TOOLCHAIN}/bin/llvm-ar" \
+            --nm="${TOOLCHAIN}/bin/llvm-nm" \
+            --ranlib="${TOOLCHAIN}/bin/llvm-ranlib" \
+            --strip="${TOOLCHAIN}/bin/llvm-strip" \
+            --sysroot="${SYSROOT}" \
             --enable-cross-compile \
-            --cc="$TOOLCHAIN/bin/aarch64-linux-android24-clang" \
-            --cxx="$TOOLCHAIN/bin/aarch64-linux-android24-clang++" \
-            --ar=aarch64-linux-android-ar \
-            --ranlib=aarch64-linux-android-ranlib \
-            --strip=aarch64-linux-android-strip \
-            --prefix="$INSTALL_DIR" \
-            --enable-shared \
-            --disable-static \
-            --enable-pic \
-            --enable-asm \
-            --enable-neon \
-            --enable-jni \
-            --enable-mediacodec \
-            --enable-avcodec \
-            --enable-avformat \
-            --enable-avutil \
-            --enable-swscale \
-            --enable-swresample \
-            --disable-avdevice \
-            --disable-avfilter \
+            --enable-static \
+            --disable-shared \
             --disable-programs \
             --disable-doc \
-            --disable-encoders \
-            --disable-muxers \
-            --disable-devices \
+            --disable-avdevice \
+            --disable-avfilter \
+            --disable-avformat \
+            --disable-swscale \
             --disable-network \
-            --enable-small \
-            --extra-cflags="-O3 -fPIC -march=armv8-a+simd+crypto" \
-            --extra-ldflags="-Wl,-z,max-page-size=16384 -Wl,-s" \
-          || { echo "----- ffbuild/config.log (200 baris terakhir) -----"; [ -f ffbuild/config.log ] && tail -n 200 ffbuild/config.log || true; exit 1; }
+            --disable-everything \
+            --enable-swresample \
+            --enable-avcodec \
+            --enable-avutil \
+            --enable-decoder="${ENABLED_DECODERS}" \
+            --enable-pic \
+            --enable-small
 
-          make -j"$(nproc)"
+          make -j$(nproc)
           make install
 
-          # Rapikan symlink .so versi agar langsung bernama lib*.so yang bersih
-          cd "$INSTALL_DIR/lib"
-          rm -f *.so.* pkgconfig -rf
-          "$TOOLCHAIN/bin/llvm-strip" --strip-unneeded *.so
-          ls -lh "$INSTALL_DIR/lib/"
-
-      - name: Verify Shared Libraries & Anti-libc++_shared Guard
+      - name: Link FFmpeg into Media3 decoder_ffmpeg & Build AAR
         run: |
-          set -euo pipefail
-          cd "$INSTALL_DIR/lib"
-          file *.so
+          FFMPEG_MODULE_DIR="$(pwd)/media3/libraries/decoder_ffmpeg/src/main"
+          rm -rf "${FFMPEG_MODULE_DIR}/jni/ffmpeg"
+          mkdir -p "${FFMPEG_MODULE_DIR}/jni/ffmpeg/android-libs/arm64-v8a"
+          cp -r "$(pwd)/ffmpeg-out/arm64-v8a/include" "${FFMPEG_MODULE_DIR}/jni/ffmpeg/"
+          cp "$(pwd)/ffmpeg-out/arm64-v8a/lib/"*.a "${FFMPEG_MODULE_DIR}/jni/ffmpeg/android-libs/arm64-v8a/"
 
-          BAD=0
-          for sofile in *.so; do
-            echo "---- NEEDED for $sofile ----"
-            NEEDED=$("$TOOLCHAIN/bin/llvm-readelf" -d "$sofile" | grep 'NEEDED' || true)
-            echo "$NEEDED"
-            while IFS= read -r line; do
-              [ -z "$line" ] && continue
-              lib=$(echo "$line" | sed -E 's/.*\[(.*)\].*/\1/')
-              case "$lib" in
-                libc.so|libm.so|libdl.so|libz.so|liblog.so|libandroid.so|libmediandk.so|libavutil.so|libavcodec.so|libavformat.so|libswscale.so|libswresample.so)
-                  echo "OK: $lib"
-                  ;;
-                *)
-                  echo "ERROR: Library asing terdeteksi di $sofile: $lib"
-                  BAD=1
-                  ;;
-              esac
-            done <<< "$NEEDED"
-          done
+          cd media3
+          ./gradlew :lib-decoder-ffmpeg:assembleRelease \
+            -Pandroid.injected.build.abi=arm64-v8a
 
-          if [ "$BAD" -ne 0 ]; then
-            echo "GAGAL: Ditemukan dependency eksternal yang tidak aman di Android!"
-            exit 1
-          fi
-
-      - name: Package & Upload Artifact
-        run: |
-          set -euo pipefail
-          tar -czf "$GITHUB_WORKSPACE/ffmpeg-dec-n9.1-arm64.tar.gz" -C "$INSTALL_DIR" include lib
-          ls -lh "$GITHUB_WORKSPACE/ffmpeg-dec-n9.1-arm64.tar.gz"
-
-      - name: Upload Artifact
-        uses: actions/upload-artifact@v4
+      - name: Upload Audio Decoder AAR
+        uses: actions/upload-artifact@v6
         with:
-          name: ffmpeg-dec-n9.1-arm64
-          path: ffmpeg-dec-n9.1-arm64.tar.gz
-          compression-level: 6
+          name: media3-decoder-ffmpeg-audio-arm64
+          path: media3/libraries/decoder_ffmpeg/buildout/outputs/aar/*.aar
+          if-no-files-found: error
