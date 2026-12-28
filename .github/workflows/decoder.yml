@@ -86,8 +86,8 @@ jobs:
             -Pandroid.injected.build.abi=arm64-v8a
 
       - name: Upload Audio Decoder AAR
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v4
         with:
           name: media3-decoder-ffmpeg-audio-arm64
-          path: media3/libraries/decoder_ffmpeg/buildout/outputs/aar/*.aar
+          path: media3/libraries/decoder_ffmpeg/**/outputs/aar/*release.aar
           if-no-files-found: error
