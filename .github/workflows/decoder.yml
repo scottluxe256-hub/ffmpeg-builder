@@ -6,7 +6,7 @@ on:
 env:
   NDK_VERSION: "27.2.12479018"
   MEDIA3_TAG: "1.11.1"
-  FFMPEG_TAG: "n7.1"
+  FFMPEG_TAG: "n9.1"
   MIN_API: "29"
 
 jobs:
