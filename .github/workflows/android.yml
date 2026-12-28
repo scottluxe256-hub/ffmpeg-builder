@@ -5,7 +5,7 @@ on:
 
 env:
   # Naikkan nilai ini kalau suatu saat mengubah versi/flag library agar cache build_assets diperbarui
-  LIBS_CACHE_KEY: libs-arm64-stable-2026-12
+  LIBS_CACHE_KEY: libs-arm64-slim-2026-12
 
 jobs:
   build-android-static:
@@ -145,7 +145,7 @@ jobs:
             exit 1
           }
 
-      - name: "5. Build libaom (v3.15.3 - AV1 & AVIF)"
+      - name: "5. Build libaom (v3.15.3 - AVIF Encoder Only)"
         if: steps.cache-libs.outputs.cache-hit != 'true'
         run: |
           set -euxo pipefail
@@ -158,12 +158,13 @@ jobs:
             -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
             -DCMAKE_INSTALL_PREFIX="$PREFIX" -DCMAKE_INSTALL_LIBDIR=lib \
             -DBUILD_SHARED_LIBS=OFF \
+            -DCONFIG_AV1_DECODER=0 \
             -DENABLE_TESTS=OFF -DENABLE_EXAMPLES=OFF -DENABLE_TOOLS=OFF -DENABLE_DOCS=OFF \
             -DCMAKE_POLICY_VERSION_MINIMUM=3.5
           ninja -C "$SRC/aom/build" install
           printf "prefix=%s\nexec_prefix=\${prefix}\nlibdir=\${prefix}/lib\nincludedir=\${prefix}/include\n\nName: aom\nDescription: AV1 Video Codec Library\nVersion: 3.15.3\nLibs: -L\${libdir} -laom -lc++_static -lc++abi -lm\nCflags: -I\${includedir}\n" "$PREFIX" > "$PREFIX/lib/pkgconfig/aom.pc"
 
-      - name: "6. Build libvpx (v1.17.0)"
+      - name: "6. Build libvpx (v1.17.0 - VP9 Only)"
         if: steps.cache-libs.outputs.cache-hit != 'true'
         run: |
           set -euxo pipefail
@@ -171,6 +172,7 @@ jobs:
           mkdir -p "$SRC/libvpx-b" && cd "$SRC/libvpx-b"
           ../libvpx/configure --target=arm64-android-gcc --prefix="$PREFIX" \
             --disable-shared --enable-static \
+            --disable-vp8 \
             --disable-examples --disable-unit-tests --disable-docs \
             --enable-pic
           make -j$(nproc) && make install
@@ -248,11 +250,11 @@ jobs:
             pkg-config --static --libs "$pkg"
           done
 
-      # --- FFMPEG CORE BUILD (n9.1 "Gauss") ---
+      # --- FFMPEG CORE BUILD (n9.1 "Gauss" - Slim) ---
 
       - name: Build FFmpeg n9.1
         run: |
-          set -euo pipefail
+          set -euxo pipefail
           mkdir ffmpeg_source && cd ffmpeg_source
           git init -q
           git remote add origin https://github.com/FFmpeg/FFmpeg.git
@@ -275,13 +277,19 @@ jobs:
             --extra-libs="-lc++_static -lc++abi -lm -ldl -lz -llog -landroid -pthread" \
             --prefix="$INSTALL_DIR" \
             --enable-static --disable-shared \
+            --enable-small \
             --enable-asm --enable-neon \
             --enable-gpl --enable-nonfree \
             --enable-jni --enable-mediacodec \
+            --disable-doc --disable-debug \
+            --disable-avdevice --disable-network \
+            --disable-encoders --disable-decoders \
             --enable-libx264 --enable-libx265 --enable-libsvtav1 \
             --enable-libaom --enable-libvpx --enable-libwebp \
             --enable-libopus --enable-libfdk-aac --enable-libfdk-xhe-aac \
             --enable-libsoxr \
+            --enable-encoder=libx264,libx265,libsvtav1,libaom_av1,libvpx_vp9,libwebp,libopus,libfdk_aac,libfdk_xhe_aac,h264_mediacodec,hevc_mediacodec,av1_mediacodec,vp9_mediacodec,aac,flac,alac,ac3,eac3,mp3,pcm_s16le,pcm_s24le,pcm_s32le,pcm_f32le,mjpeg,png \
+            --enable-decoder=h264,hevc,av1,vp9,h264_mediacodec,hevc_mediacodec,av1_mediacodec,vp9_mediacodec,mjpeg,png,webp,aac,libfdk_aac,libfdk_xhe_aac,libopus,opus,vorbis,mp3,flac,alac,ac3,eac3,pcm_s16le,pcm_s24le,pcm_s32le,pcm_f32le,pcm_s16be,pcm_s24be,pcm_s32be \
           || { echo "----- ffbuild/config.log (300 baris terakhir) -----"; [ -f ffbuild/config.log ] && tail -n 300 ffbuild/config.log || true; exit 1; }
           # Catatan: kalau saat link muncul error "duplicate symbol" antara libfdk-aac.a & libfdk-xhe-aac.a,
           # tambahkan -Wl,--allow-multiple-definition ke dalam --extra-ldflags di atas.
