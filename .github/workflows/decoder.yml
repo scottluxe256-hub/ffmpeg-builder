@@ -69,13 +69,13 @@ jobs:
             --disable-doc \
             --disable-network \
             --disable-iconv \
+            --disable-vulkan \
+            --disable-zlib \
             --disable-everything \
             --disable-avdevice \
             --disable-avfilter \
             --disable-avformat \
             --disable-swscale \
-            --disable-network \
-            --disable-everything \
             --enable-swresample \
             --enable-avcodec \
             --enable-avutil \
