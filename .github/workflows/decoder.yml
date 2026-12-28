@@ -84,7 +84,6 @@ jobs:
             --enable-swresample \
             --disable-avdevice \
             --disable-avfilter \
-            --disable-postproc \
             --disable-programs \
             --disable-doc \
             --disable-encoders \
