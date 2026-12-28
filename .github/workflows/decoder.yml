@@ -1,0 +1,150 @@
+name: Build FFmpeg Decoder-Only Android ARM64
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build-ffmpeg-dec:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Install Build Dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq build-essential pkg-config git yasm nasm wget unzip binutils
+
+      - name: Cache Android NDK r26b
+        uses: actions/cache@v4
+        with:
+          path: android-ndk-r26b
+          key: ndk-r26b-linux-x86_64
+
+      - name: Setup Environment & Android NDK r26b
+        run: |
+          set -euxo pipefail
+          if [ ! -d "android-ndk-r26b" ]; then
+            wget -q https://dl.google.com/android/repository/android-ndk-r26b-linux.zip
+            unzip -q android-ndk-r26b-linux.zip
+          fi
+
+          INSTALL_DIR="$GITHUB_WORKSPACE/ffmpeg_dec_out"
+          TOOLCHAIN="$GITHUB_WORKSPACE/android-ndk-r26b/toolchains/llvm/prebuilt/linux-x86_64"
+
+          mkdir -p "$INSTALL_DIR"
+          mkdir -p "$GITHUB_WORKSPACE/bin_wrapper"
+          cd "$GITHUB_WORKSPACE/bin_wrapper"
+          ln -sf "$TOOLCHAIN/bin/llvm-ar" aarch64-linux-android-ar
+          ln -sf "$TOOLCHAIN/bin/llvm-as" aarch64-linux-android-as
+          ln -sf "$TOOLCHAIN/bin/ld.lld" aarch64-linux-android-ld
+          ln -sf "$TOOLCHAIN/bin/llvm-nm" aarch64-linux-android-nm
+          ln -sf "$TOOLCHAIN/bin/llvm-ranlib" aarch64-linux-android-ranlib
+          ln -sf "$TOOLCHAIN/bin/llvm-strip" aarch64-linux-android-strip
+
+          echo "TOOLCHAIN=$TOOLCHAIN" >> "$GITHUB_ENV"
+          echo "INSTALL_DIR=$INSTALL_DIR" >> "$GITHUB_ENV"
+          echo "$GITHUB_WORKSPACE/bin_wrapper" >> "$GITHUB_PATH"
+
+      - name: Build FFmpeg n9.1 Decoder-Only (arm64-v8a)
+        run: |
+          set -euo pipefail
+          mkdir -p ffmpeg_source && cd ffmpeg_source
+          git init -q
+          git remote add origin https://github.com/FFmpeg/FFmpeg.git
+          git fetch --depth 1 origin tag n9.1
+          git checkout -q FETCH_HEAD
+
+          # Semua decoder, demuxer, parser & protocol lokal aktif (anti ERR_OPEN_INPUT)
+          # Hanya buang encoder, muxer, CLI tools, doc, & network
+          ./configure \
+            --target-os=android \
+            --arch=aarch64 \
+            --cpu=armv8-a \
+            --enable-cross-compile \
+            --cc="$TOOLCHAIN/bin/aarch64-linux-android24-clang" \
+            --cxx="$TOOLCHAIN/bin/aarch64-linux-android24-clang++" \
+            --ar=aarch64-linux-android-ar \
+            --ranlib=aarch64-linux-android-ranlib \
+            --strip=aarch64-linux-android-strip \
+            --prefix="$INSTALL_DIR" \
+            --enable-shared \
+            --disable-static \
+            --enable-pic \
+            --enable-asm \
+            --enable-neon \
+            --enable-jni \
+            --enable-mediacodec \
+            --enable-avcodec \
+            --enable-avformat \
+            --enable-avutil \
+            --enable-swscale \
+            --enable-swresample \
+            --disable-avdevice \
+            --disable-avfilter \
+            --disable-postproc \
+            --disable-programs \
+            --disable-doc \
+            --disable-encoders \
+            --disable-muxers \
+            --disable-devices \
+            --disable-network \
+            --enable-small \
+            --extra-cflags="-O3 -fPIC -march=armv8-a+simd+crypto" \
+            --extra-ldflags="-Wl,-z,max-page-size=16384 -Wl,-s" \
+          || { echo "----- ffbuild/config.log (200 baris terakhir) -----"; [ -f ffbuild/config.log ] && tail -n 200 ffbuild/config.log || true; exit 1; }
+
+          make -j"$(nproc)"
+          make install
+
+          # Rapikan symlink .so versi agar langsung bernama lib*.so yang bersih
+          cd "$INSTALL_DIR/lib"
+          rm -f *.so.* pkgconfig -rf
+          "$TOOLCHAIN/bin/llvm-strip" --strip-unneeded *.so
+          ls -lh "$INSTALL_DIR/lib/"
+
+      - name: Verify Shared Libraries & Anti-libc++_shared Guard
+        run: |
+          set -euo pipefail
+          cd "$INSTALL_DIR/lib"
+          file *.so
+
+          BAD=0
+          for sofile in *.so; do
+            echo "---- NEEDED for $sofile ----"
+            NEEDED=$("$TOOLCHAIN/bin/llvm-readelf" -d "$sofile" | grep 'NEEDED' || true)
+            echo "$NEEDED"
+            while IFS= read -r line; do
+              [ -z "$line" ] && continue
+              lib=$(echo "$line" | sed -E 's/.*\[(.*)\].*/\1/')
+              case "$lib" in
+                libc.so|libm.so|libdl.so|libz.so|liblog.so|libandroid.so|libmediandk.so|libavutil.so|libavcodec.so|libavformat.so|libswscale.so|libswresample.so)
+                  echo "OK: $lib"
+                  ;;
+                *)
+                  echo "ERROR: Library asing terdeteksi di $sofile: $lib"
+                  BAD=1
+                  ;;
+              esac
+            done <<< "$NEEDED"
+          done
+
+          if [ "$BAD" -ne 0 ]; then
+            echo "GAGAL: Ditemukan dependency eksternal yang tidak aman di Android!"
+            exit 1
+          fi
+
+      - name: Package & Upload Artifact
+        run: |
+          set -euo pipefail
+          tar -czf "$GITHUB_WORKSPACE/ffmpeg-dec-n9.1-arm64.tar.gz" -C "$INSTALL_DIR" include lib
+          ls -lh "$GITHUB_WORKSPACE/ffmpeg-dec-n9.1-arm64.tar.gz"
+
+      - name: Upload Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ffmpeg-dec-n9.1-arm64
+          path: ffmpeg-dec-n9.1-arm64.tar.gz
+          compression-level: 6
