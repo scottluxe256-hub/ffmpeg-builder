@@ -5,7 +5,7 @@ on:
 
 env:
   # Naikkan nilai ini kalau suatu saat mengubah versi/flag library agar cache build_assets diperbarui
-  LIBS_CACHE_KEY: libs-arm64-slim-2026-12
+  LIBS_CACHE_KEY: libs-arm64-slim-2026-12-dav1d
 
 jobs:
   build-android-static:
@@ -20,7 +20,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y build-essential autoconf automake libtool pkg-config \
-            git yasm nasm texinfo cmake ninja-build wget unzip python3 binutils
+            git yasm nasm texinfo cmake ninja-build wget unzip python3 python3-pip binutils
 
       - name: Cache Android NDK r26b
         uses: actions/cache@v4
@@ -76,7 +76,7 @@ jobs:
           path: build_assets
           key: ${{ env.LIBS_CACHE_KEY }}
 
-      # --- BUILD EXTERNAL LIBRARIES (10 LIBRARY STABIL) ---
+      # --- BUILD EXTERNAL LIBRARIES (11 LIBRARY STABIL) ---
 
       - name: "1. Build zlib (v1.4)"
         if: steps.cache-libs.outputs.cache-hit != 'true'
@@ -238,6 +238,31 @@ jobs:
             printf "prefix=%s\nexec_prefix=\${prefix}\nlibdir=\${prefix}/lib\nincludedir=\${prefix}/include\n\nName: soxr\nDescription: High quality, one-dimensional sample-rate conversion library\nVersion: 0.1.3\nLibs: -L\${libdir} -lsoxr -lm\nCflags: -I\${includedir}\n" "$PREFIX" > "$PREFIX/lib/pkgconfig/soxr.pc"
           fi
 
+      - name: "11. Build dav1d (1.5.1 - AV1 Decoder)"
+        if: steps.cache-libs.outputs.cache-hit != 'true'
+        run: |
+          set -euxo pipefail
+          pip3 install --break-system-packages meson || pip3 install meson
+          git clone --depth 1 --branch 1.5.1 https://code.videolan.org/videolan/dav1d.git "$SRC/dav1d"
+          cat > "$SRC/dav1d/android-arm64.cross" <<EOF
+          [binaries]
+          c = '$TOOLCHAIN/bin/aarch64-linux-android29-clang'
+          ar = '$TOOLCHAIN/bin/llvm-ar'
+          strip = '$TOOLCHAIN/bin/llvm-strip'
+          pkgconfig = 'pkg-config'
+          [host_machine]
+          system = 'android'
+          cpu_family = 'aarch64'
+          cpu = 'armv8-a'
+          endian = 'little'
+          EOF
+          meson setup "$SRC/dav1d/build" "$SRC/dav1d" \
+            --cross-file "$SRC/dav1d/android-arm64.cross" \
+            --prefix="$PREFIX" --libdir=lib \
+            --default-library=static --buildtype=release \
+            -Denable_tools=false -Denable_tests=false -Denable_examples=false
+          ninja -C "$SRC/dav1d/build" install
+
       # --- VALIDASI PKG-CONFIG SEBELUM COMPILE FFMPEG ---
 
       - name: Validate pkg-config Static Libs
@@ -245,7 +270,7 @@ jobs:
           set -euo pipefail
           export PKG_CONFIG_PATH="$INSTALL_DIR/lib/pkgconfig:$INSTALL_DIR/lib64/pkgconfig"
           ls -lh "$INSTALL_DIR/lib/libz.a"
-          for pkg in x264 x265 SvtAv1Enc aom vpx libwebp opus fdk-aac fdk-xhe-aac soxr; do
+          for pkg in x264 x265 SvtAv1Enc aom vpx libwebp opus fdk-aac fdk-xhe-aac soxr dav1d; do
             echo "=== $pkg ==="
             pkg-config --static --libs "$pkg"
           done
@@ -287,12 +312,10 @@ jobs:
             --enable-libx264 --enable-libx265 --enable-libsvtav1 \
             --enable-libaom --enable-libvpx --enable-libwebp \
             --enable-libopus --enable-libfdk-aac --enable-libfdk-xhe-aac \
-            --enable-libsoxr \
+            --enable-libsoxr --enable-libdav1d \
             --enable-encoder=libx264,libx265,libsvtav1,libaom_av1,libvpx_vp9,libwebp,libopus,libfdk_aac,libfdk_xhe_aac,h264_mediacodec,hevc_mediacodec,av1_mediacodec,vp9_mediacodec,aac,flac,alac,ac3,eac3,mp3,pcm_s16le,pcm_s24le,pcm_s32le,pcm_f32le,mjpeg,png \
-            --enable-decoder=h264,hevc,av1,vp9,h264_mediacodec,hevc_mediacodec,av1_mediacodec,vp9_mediacodec,mjpeg,png,webp,aac,libfdk_aac,libfdk_xhe_aac,libopus,opus,vorbis,mp3,flac,alac,ac3,eac3,pcm_s16le,pcm_s24le,pcm_s32le,pcm_f32le,pcm_s16be,pcm_s24be,pcm_s32be \
+            --enable-decoder=libdav1d,h264,hevc,av1,vp9,h264_mediacodec,hevc_mediacodec,av1_mediacodec,vp9_mediacodec,mjpeg,png,webp,aac,libfdk_aac,libfdk_xhe_aac,libopus,opus,vorbis,mp3,flac,alac,ac3,eac3,pcm_s16le,pcm_s24le,pcm_s32le,pcm_f32le,pcm_s16be,pcm_s24be,pcm_s32be \
           || { echo "----- ffbuild/config.log (300 baris terakhir) -----"; [ -f ffbuild/config.log ] && tail -n 300 ffbuild/config.log || true; exit 1; }
-          # Catatan: kalau saat link muncul error "duplicate symbol" antara libfdk-aac.a & libfdk-xhe-aac.a,
-          # tambahkan -Wl,--allow-multiple-definition ke dalam --extra-ldflags di atas.
 
           make -j$(nproc)
           "$TOOLCHAIN/bin/llvm-strip" --strip-unneeded ffmpeg
